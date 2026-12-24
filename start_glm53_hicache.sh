@@ -14,6 +14,15 @@ MODEL_PATH="${1:-${MODEL_PATH:-/mnt/models/GLM-5.3-Flash}}"
 LOG_PATH="${LOG_PATH:-$PWD/logs}"
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 PORT="${PORT:-30000}"
+MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-294912}"
+if [[ ! $MAX_RUNNING_REQUESTS =~ ^[1-9][0-9]*$ || ! $MAX_TOTAL_TOKENS =~ ^[1-9][0-9]*$ ]]; then
+    echo "MAX_RUNNING_REQUESTS and MAX_TOTAL_TOKENS must be positive integers" >&2
+    exit 1
+fi
+if (( MAX_TOTAL_TOKENS < MAX_RUNNING_REQUESTS * 65537 )); then
+    echo "Warning: token budget below $MAX_RUNNING_REQUESTS independent 64K inputs plus one output token each." >&2
+fi
 args=(
     --model-path "$MODEL_PATH"
     --served-model-name GLM-5.3-Flash
@@ -21,8 +30,8 @@ args=(
     --host "${HOST:-127.0.0.1}" --port "$PORT"
     --tp-size 8
     --context-length 69632
-    --max-total-tokens 294912
-    --max-running-requests 4
+    --max-total-tokens "$MAX_TOTAL_TOKENS"
+    --max-running-requests "$MAX_RUNNING_REQUESTS"
     --chunked-prefill-size 4096
     --mem-fraction-static 0.80
     --dsa-prefill-backend tilelang

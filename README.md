@@ -54,6 +54,19 @@ grep SERVER_PID "$log"
 
 日志末尾的 EXIT 行记录预检查或服务阶段、退出码及启动脚本收到的信号。前台 Ctrl+C 通常对应 SIGINT，服务自行处理信号后也可能返回 0。后台应停止 SERVER_PID 对应的进程，保留启动脚本以记录退出状态。若启动脚本被 SIGKILL 强制终止、容器突然停止或日志无法写入，可能没有 EXIT 行。
 
+### 对比客户端并发 1 和 8
+
+默认 `MAX_RUNNING_REQUESTS=4`，服务端最多同时运行 4 个请求。若要比较客户端并发 1 和 8，先停掉旧服务，再按以下配置启动一次。两组测试保持服务端参数一致，只改变客户端同时在途的请求数。
+
+```bash
+PORT=10010 MAX_RUNNING_REQUESTS=8 MAX_TOTAL_TOKENS=589824 \
+    bash start_glm53_hicache.sh --background /mnt/models/GLM-5.3-Flash
+```
+
+8 条无共享前缀的 64K 输入合计 524,288 tokens。按每条再留 1 个输出位置估算为 524,296 tokens。这里建议将 GPU 池上限设为 589,824，给页对齐和调度留余量。该配置有待实机验证。启动后用 `/server_info` 检查实际容量，并重新核对主机池分配。第 4 节的实测容量仅对应原配置。
+
+并发 8 不保证单次前向计算恰好有 8 条请求。SGLang 会动态调度，且长输入按 4,096 token 分块预填充。输出只有 1 token 时尤其要区分客户端并发与实际批大小。若要对比服务端限流，分别设置 `MAX_RUNNING_REQUESTS=1` 和 `8` 并重启，保持客户端负载和 token 上限一致。
+
 ## 3. 在宿主机另开终端验证
 
 ```bash
@@ -128,7 +141,7 @@ import json, sys
 d = json.load(sys.stdin)
 for key in ("tp_size", "enable_hierarchical_cache", "hicache_size",
             "hicache_write_policy", "hicache_io_backend", "hicache_mem_layout",
-            "max_total_num_tokens", "page_size", "mamba_radix_cache_strategy",
+            "max_running_requests", "max_total_num_tokens", "page_size", "mamba_radix_cache_strategy",
             "mamba_track_interval"):
     print(key, d.get(key))
 '
