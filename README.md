@@ -49,7 +49,74 @@ curl -fsS http://127.0.0.1:30000/generate \
 
 检查响应的 meta_info.completion_tokens 是否为 1。首次请求只检查服务可用性。验证 DRAM 回读还需先写入前缀、驱逐显存中的对应缓存，再检查 cached_tokens_details.host 大于 0 且 device 为 0。使用 Ctrl+C 停止前台服务，容器可继续复用。
 
-## 配置与排查
+## 4. 实机启动记录与缓存容量
+
+2026-12-24，单机 8 张 H20-3e、SGLang v1.0.0、GLM-5.3-Flash、TP8。TP0–TP7 的缓存分配日志一致，随后服务返回 HTTP 200 并报告就绪。**每个 TP rank 的 HiCache 主机池合计约 128.76 GB，整机约 1,030.08 GB。** 这次日志确认了缓存初始化，尚未验证 DRAM 回读、90% 前缀命中率、吞吐或 TTFT。
+
+### L2 · 主机 DRAM
+
+`--hicache-size 128` 为每个 rank 设置 128 GB 预算，供下列缓存池共同使用。以 TP0 为例，其他七个 rank 的日志数值相同。
+
+| 主机缓存池 | 每个 rank | 8 个 rank 合计 | 占比 |
+|---|---:|---:|---:|
+| KV Cache | 23.14 GB | 185.12 GB | 17.97% |
+| DSA Indexer | 0.75 GB | 6.00 GB | 0.58% |
+| Mamba 状态 | 104.87 GB | 838.96 GB | 81.45% |
+| **合计** | **128.76 GB** | **1,030.08 GB** | **100%** |
+
+Mamba 状态占主机池的 81.45%，因此只看 KV 的 23.14 GB 会低估 HiCache 的总分配量。三项日志相加比每个 rank 的预算多约 0.76 GB。以上按日志显示精度汇总，无法据此确定偏差来源或进程实际驻留内存。
+
+### L1 · GPU 显存
+
+| GPU 缓存项 | 每张卡 | 8 卡合计 |
+|---|---:|---:|
+| KV Cache（BF16） | 3.20 GiB | 25.60 GiB |
+| Mamba Conv State | 0.49 GiB | 3.92 GiB |
+| Mamba SSM State | 14.00 GiB | 112.00 GiB |
+| **上述三项小计** | **17.69 GiB** | **141.52 GiB** |
+
+小计不含模型权重、运行时工作区和日志未单列的其他显存。v1.0.0 的 [GPU 缓存源码](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/mem_cache/memory_pool.py#L120) 以 2³⁰ 字节为单位，日志标作 GB，表中按 GiB 标注。[主机池源码](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/mem_cache/pool_host/base.py#L524-L527) 则以 10⁹ 字节为 1 GB。
+
+### 逻辑容量与测试设计
+
+| 容量指标 | L1 GPU | L2 DRAM | L2 / L1 |
+|---|---:|---:|---:|
+| KV token 数 | 294,912 | 2,054,144 | 6.97 倍 |
+| Mamba 状态槽位 | 842 | 5,683 | 6.75 倍 |
+
+TP8 的各 rank 共同处理同一批序列。物理内存可以跨 rank 相加，逻辑 token 数和状态槽位不能再乘以 8。两层可能保存相同前缀，也不能直接相加得到唯一前缀容量。
+
+下表将每层的 KV token 容量除以输入长度并向下取整，仅估算能存放多少条互不共享的完整输入。未计输出、页对齐、Mamba 检查点和调度开销。服务的运行并发上限仍为 4。
+
+| 单条输入 | L1 可存放的输入数 | L2 可存放的输入数 |
+|---|---:|---:|
+| 4K（4,096 tokens） | 72 | 501 |
+| 32K（32,768 tokens） | 9 | 62 |
+| 64K（65,536 tokens） | 4 | 31 |
+
+**如何验证 DRAM 命中**：连续重复一条 64K 请求可能直接命中 GPU。先预热目标前缀，等待写入主机池，再用不同前缀的请求对 GPU 池施加容量压力。最后重发带目标前缀的请求，检查 `/generate` 返回的 `meta_info.cached_tokens_details`。仅当 `device=0`、`host` 达到目标且 `storage` 为 0 或缺省时，才将该次复用归为纯 DRAM 命中。测试 90% 时，按整组的 `Σ host / Σ prompt_tokens` 核验，预热和驱逐请求不参与统计。
+
+### 复核本次启动
+
+在容器中进入启动脚本的工作目录。脚本用 `tee -a` 追加日志，以下命令只取 TP0 最近一次 Mamba 初始化之后的缓存记录，避免把历史启动或其他 rank 重复相加。
+
+```bash
+awk '/TP0 PID/ && /Mamba Cache is allocated/ {out=""}
+     /TP0 PID/ && /Mamba Cache is allocated|KV Cache is allocated|hierarchical KV host pool|host memory for DSA indexer|host memory for hierarchical Mamba cache/ {out=out $0 ORS}
+     END {printf "%s", out}' "${LOG_PATH:-$PWD/logs}/glm53_hicache.log"
+
+curl -fsS http://127.0.0.1:30000/server_info | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for key in ("tp_size", "enable_hierarchical_cache", "hicache_size",
+            "hicache_write_policy", "hicache_io_backend", "hicache_mem_layout",
+            "max_total_num_tokens", "page_size", "mamba_radix_cache_strategy",
+            "mamba_track_interval"):
+    print(key, d.get(key))
+'
+```
+
+## 5. 配置与排查
 
 | 参数 | 默认值 |
 |---|---|
@@ -63,7 +130,5 @@ curl -fsS http://127.0.0.1:30000/generate \
 | CUDA Graph | 预填充和解码均关闭 |
 
 若 memlock 提升失败，检查容器启动参数和 ulimit -Hl。若内存分配失败，检查主机 MemAvailable、容器上限和服务日志中的各池分配量。GPU 空闲显存不足时，先核对其他任务占用。
-
-本仓库只提供 GLM 服务部署。目标节点的权重加载和 HiCache 回读仍需实机验证。
 
 参考 [SGLang v1.0.0](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) 与 [HiCache 配置源码](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/fields/memory.py)。
