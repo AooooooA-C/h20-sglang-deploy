@@ -79,6 +79,23 @@ curl -fsS http://127.0.0.1:30000/generate \
 
 检查响应的 meta_info.completion_tokens 是否为 1。首次请求只检查服务可用性。验证 DRAM 回读还需先写入前缀、驱逐显存中的对应缓存，再检查 cached_tokens_details.host 大于 0 且 device 为 0。使用 Ctrl+C 停止前台服务，容器可继续复用。
 
+### 区分 HBM 命中与 DRAM 回读
+
+在仓库目录运行 [check_hicache_hits.py](check_hicache_hits.py)，只依赖 Python 3 标准库。将地址改成服务实际监听的 IP 和端口，末尾不加 `/v1`。
+
+```bash
+BASE=http://127.0.0.1:30000
+# 写入随机前缀后立即复用，观察第二条请求的 HBM 命中数
+python3 check_hicache_hits.py "$BASE"
+
+# 仅在空闲测试节点运行，长请求会驱逐现有 GPU 缓存
+python3 check_hicache_hits.py "$BASE" --evict
+```
+
+默认模式打印两条请求的实际命中数，第二条的 `HBM=4096` 表示完整复用了显存中的前缀。`--evict` 模式会重新预热，再根据 GPU 池容量发送多条最长 64K 的独立请求。最后一次请求只有在 `HBM=0`、`DRAM=4096`、`storage=0` 时才输出 PASS。若未通过，先检查最后一行的分层计数，区分显存残留和未命中重算。
+
+复用请求包含 4,096 个共享 token 和 256 个新 token，完整复用时命中率为 94.12%。该脚本用于检查命中来源，不统计 90% 命中场景的性能。
+
 ## 4. 实机启动记录与缓存容量
 
 2026-12-24，单机 8 张 H20-3e、SGLang v1.0.0、GLM-5.3-Flash、TP8。TP0–TP7 的缓存分配日志一致，随后服务返回 HTTP 200 并报告就绪。**每个 TP rank 的 HiCache 主机池合计约 128.76 GB，整机约 1,030.08 GB。** 这次日志确认了缓存初始化，尚未验证 DRAM 回读、90% 前缀命中率、吞吐或 TTFT。
