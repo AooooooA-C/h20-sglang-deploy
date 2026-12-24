@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -gt 1 ]]; then
-    echo "Usage: bash $0 [/path/to/GLM-5.3-Flash]" >&2
+background=0
+if [[ ${1:-} == --background ]]; then
+    background=1
+    shift
+fi
+if [[ $# -gt 1 || ${1:-} == --* ]]; then
+    echo "Usage: bash $0 [--background] [/path/to/GLM-5.3-Flash]" >&2
     exit 1
 fi
 MODEL_PATH="${1:-${MODEL_PATH:-/mnt/models/GLM-5.3-Flash}}"
@@ -13,7 +18,7 @@ args=(
     --model-path "$MODEL_PATH"
     --served-model-name GLM-5.3-Flash
     --trust-remote-code
-    --host 127.0.0.1 --port "$PORT"
+    --host "${HOST:-127.0.0.1}" --port "$PORT"
     --tp-size 8
     --context-length 69632
     --max-total-tokens 294912
@@ -36,8 +41,26 @@ printf '%q ' PYTHONUNBUFFERED=1 sglang serve "${args[@]}"
 echo
 if [[ ${DRY_RUN:-0} == 1 ]]; then exit 0; fi
 
-ulimit -l unlimited || { echo "Cannot raise memlock; check container --ulimit memlock=-1:-1" >&2; exit 1; }
 mkdir -p "$LOG_PATH"
+LOG_FILE="${GLM_RUN_LOG:-$LOG_PATH/glm53_hicache_$(date +%Y%m%d_%H%M%S)_$$.log}"
+echo "Log: $LOG_FILE"
+if (( background )); then
+    # Keep the launcher alive to record the server's final exit code.
+    nohup env GLM_RUN_LOG="$LOG_FILE" bash "$0" "$MODEL_PATH" </dev/null >>"$LOG_FILE" 2>&1 &
+    echo "Launcher PID: $! (startup pending). Follow: tail -f \"$LOG_FILE\""
+    exit 0
+fi
+if [[ -z ${GLM_RUN_LOG:-} ]]; then
+    # Ctrl+C should reach SGLang without cutting off the log writer.
+    exec > >(trap '' INT TERM; exec tee -a "$LOG_FILE") 2>&1
+fi
+signal=none
+phase=preflight
+trap 'signal=SIGINT' INT
+trap 'signal=SIGTERM' TERM
+trap 'rc=$?; echo "[$(date -Is)] EXIT phase=$phase code=$rc launcher_signal=$signal"' EXIT
+echo "[$(date -Is)] START model=$MODEL_PATH"
+ulimit -l unlimited || { echo "Cannot raise memlock; check container --ulimit memlock=-1:-1" >&2; exit 1; }
 echo "memlock (KiB): $(ulimit -l)"
 nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv
 python3 - "$MODEL_PATH" <<'PY'
@@ -72,4 +95,13 @@ else:
     print('WARNING: cgroup limit unavailable')
 PY
 
-PYTHONUNBUFFERED=1 sglang serve "${args[@]}" 2>&1 | tee -a "$LOG_PATH/glm53_hicache.log"
+phase=serve
+if [[ -n ${GLM_RUN_LOG:-} ]]; then
+    PYTHONUNBUFFERED=1 sglang serve "${args[@]}" &
+    server_pid=$!
+    echo "[$(date -Is)] SERVER_PID=$server_pid"
+    wait "$server_pid"
+else
+    echo "Foreground service: Ctrl+C stops SGLang."
+    PYTHONUNBUFFERED=1 sglang serve "${args[@]}"
+fi

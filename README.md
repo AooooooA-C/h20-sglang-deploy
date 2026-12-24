@@ -27,15 +27,32 @@ df -h /dev/shm
 bash start_glm53_hicache.sh /mnt/models/GLM-5.3-Flash
 ```
 
-脚本会尝试将当前进程的 memlock 提高至 unlimited，检查权重、版本、GPU 数和 cgroup 内存上限。命令行路径优先于 MODEL_PATH，默认路径为 /mnt/models/GLM-5.3-Flash。服务日志追加到当前目录的 logs/glm53_hicache.log。
+脚本会尝试将当前进程的 memlock 提高至 unlimited，检查权重、版本、GPU 数和 cgroup 内存上限。命令行路径优先于 MODEL_PATH，默认路径为 /mnt/models/GLM-5.3-Flash。每次启动单独写入 `logs/glm53_hicache_年月日_时分秒_进程号.log`。文件名使用容器时间，脚本打印实际路径。
 
 ```bash
 # 仅预览命令，不启动服务
 DRY_RUN=1 bash start_glm53_hicache.sh /mnt/models/GLM-5.3-Flash
 
-# 可选，调整端口和日志目录
-PORT=30001 LOG_PATH=/tmp/glm-logs bash start_glm53_hicache.sh /mnt/models/GLM-5.3-Flash
+# 可选，后台启动。与前台启动二选一。
+PORT=10010 bash start_glm53_hicache.sh --background /mnt/models/GLM-5.3-Flash
 ```
+
+前台服务就绪后会继续等待请求，按 Ctrl+C 会中断服务。后台模式用 nohup 脱离终端，返回提示符只表示已提交启动任务。容器必须保持运行。可用 HOST 指定监听地址，默认仅本机访问。若设置了 HOST 或 PORT，后面的 curl 也要使用对应地址和端口。
+
+```bash
+# 也可以直接使用启动时打印的具体日志路径
+log=$(ls -t "${LOG_PATH:-$PWD/logs}"/glm53_hicache_*.log | head -n 1)
+tail -f "$log"    # 这里按 Ctrl+C 只退出日志跟踪
+curl -i --noproxy '*' http://127.0.0.1:10010/health
+
+# 停止后台服务前先核对当前日志中的 SERVER_PID 和进程命令
+grep SERVER_PID "$log"
+# 例如 SERVER_PID=12345 时，在同一容器内执行
+# ps -p 12345 -o pid,args
+# kill -TERM 12345
+```
+
+日志末尾的 EXIT 行记录预检查或服务阶段、退出码及启动脚本收到的信号。前台 Ctrl+C 通常对应 SIGINT，服务自行处理信号后也可能返回 0。后台应停止 SERVER_PID 对应的进程，保留启动脚本以记录退出状态。若启动脚本被 SIGKILL 强制终止、容器突然停止或日志无法写入，可能没有 EXIT 行。
 
 ## 3. 在宿主机另开终端验证
 
@@ -98,12 +115,13 @@ TP8 的各 rank 共同处理同一批序列。物理内存可以跨 rank 相加�
 
 ### 复核本次启动
 
-在容器中进入启动脚本的工作目录。脚本用 `tee -a` 追加日志，以下命令只取 TP0 最近一次 Mamba 初始化之后的缓存记录，避免把历史启动或其他 rank 重复相加。
+在容器中进入启动脚本的工作目录。以下命令选用最新日志，只取 TP0 的缓存记录，避免把其他 rank 重复相加。复核旧版脚本时可将 log 设为原来的 logs/glm53_hicache.log。
 
 ```bash
+log=$(ls -t "${LOG_PATH:-$PWD/logs}"/glm53_hicache_*.log | head -n 1)
 awk '/TP0 PID/ && /Mamba Cache is allocated/ {out=""}
      /TP0 PID/ && /Mamba Cache is allocated|KV Cache is allocated|hierarchical KV host pool|host memory for DSA indexer|host memory for hierarchical Mamba cache/ {out=out $0 ORS}
-     END {printf "%s", out}' "${LOG_PATH:-$PWD/logs}/glm53_hicache.log"
+     END {printf "%s", out}' "$log"
 
 curl -fsS http://127.0.0.1:30000/server_info | python3 -c '
 import json, sys
