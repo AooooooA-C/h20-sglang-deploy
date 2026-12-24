@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 || -z ${1:-} || -z ${2:-} ]]; then
+    echo "Usage: bash $0 <image_name> <container_name>" >&2
+    exit 1
+fi
+
+IMAGE_ID="$1"
+NAME="$2"
+
+docker run -dit \
+    --gpus all \
+    --privileged \
+    --shm-size 256g \
+    --ulimit memlock=-1:-1 \
+    --network host \
+    -v /root/.cache:/root/.cache \
+    -v /tmp:/tmp \
+    -v /home:/home \
+    -v /mnt:/mnt \
+    --name "$NAME" \
+    --entrypoint /bin/bash \
+    "$IMAGE_ID"

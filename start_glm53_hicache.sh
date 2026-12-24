@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -gt 1 ]]; then
+    echo "Usage: bash $0 [/path/to/GLM-5.3-Flash]" >&2
+    exit 1
+fi
+MODEL_PATH="${1:-${MODEL_PATH:-/mnt/models/GLM-5.3-Flash}}"
+LOG_PATH="${LOG_PATH:-$PWD/logs}"
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+PORT="${PORT:-30000}"
+args=(
+    --model-path "$MODEL_PATH"
+    --served-model-name GLM-5.3-Flash
+    --trust-remote-code
+    --host 127.0.0.1 --port "$PORT"
+    --tp-size 8
+    --context-length 69632
+    --max-total-tokens 294912
+    --max-running-requests 4
+    --chunked-prefill-size 4096
+    --mem-fraction-static 0.80
+    --dsa-prefill-backend tilelang
+    --dsa-decode-backend tilelang
+    --enable-hierarchical-cache
+    --hicache-size 128
+    --hicache-write-policy write_through
+    --hicache-io-backend kernel
+    --hicache-mem-layout page_first
+    --disable-prefill-cuda-graph
+    --disable-decode-cuda-graph
+    --enable-metrics
+    --log-level info
+)
+printf '%q ' python3 -m sglang.launch_server "${args[@]}"
+echo
+if [[ ${DRY_RUN:-0} == 1 ]]; then exit 0; fi
+
+ulimit -l unlimited || { echo "Cannot raise memlock; check container --ulimit memlock=-1:-1" >&2; exit 1; }
+mkdir -p "$LOG_PATH"
+echo "memlock (KiB): $(ulimit -l)"
+nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv
+python3 - "$MODEL_PATH" <<'PY'
+import json, sys
+from pathlib import Path
+from importlib.metadata import version
+import torch
+
+root = Path(sys.argv[1])
+if json.loads((root/'config.json').read_text()).get('model_type') != 'glm5_next':
+    sys.exit('Expected GLM-5.3-Flash (glm5_next). Check the model path.')
+if not any(root.glob('*.safetensors')):
+    sys.exit('No safetensors found')
+for index in root.glob('*.safetensors.index.json'):
+    for name in set(json.loads(index.read_text())['weight_map'].values()):
+        if not (root/name).is_file():
+            sys.exit('Missing shard: '+name)
+v = version('sglang')
+print('SGLang',v,'torch',torch.__version__,'CUDA',torch.version.cuda,'GPUs',torch.cuda.device_count())
+if v.split('+')[0] != '1.0.0' or torch.cuda.device_count()!=8:
+    sys.exit('Expected SGLang 1.0.0 and 8 visible GPUs')
+budget = 128 * 8 * 10**9
+for path in ('/sys/fs/cgroup/memory.max','/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+    limit = Path(path)
+    if limit.is_file():
+        value = limit.read_text().strip()
+        print(path, value)
+        if value.isdecimal() and int(value) <= budget:
+            sys.exit('Container memory limit too low for 8 x 128 GB plus runtime.')
+        break
+else:
+    print('WARNING: cgroup limit unavailable')
+PY
+
+python3 -u -m sglang.launch_server "${args[@]}" 2>&1 | tee -a "$LOG_PATH/glm53_hicache.log"
