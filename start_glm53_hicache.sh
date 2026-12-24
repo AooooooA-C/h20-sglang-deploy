@@ -32,7 +32,7 @@ args=(
     --enable-metrics
     --log-level info
 )
-printf '%q ' python3 -m sglang.launch_server "${args[@]}"
+printf '%q ' PYTHONUNBUFFERED=1 sglang serve "${args[@]}"
 echo
 if [[ ${DRY_RUN:-0} == 1 ]]; then exit 0; fi
 
@@ -72,4 +72,4 @@ else:
     print('WARNING: cgroup limit unavailable')
 PY
 
-python3 -u -m sglang.launch_server "${args[@]}" 2>&1 | tee -a "$LOG_PATH/glm53_hicache.log"
+PYTHONUNBUFFERED=1 sglang serve "${args[@]}" 2>&1 | tee -a "$LOG_PATH/glm53_hicache.log"
