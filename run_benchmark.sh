@@ -13,6 +13,10 @@ case "${1:-}" in
        exit 2 ;;
 esac
 if [[ "$action" != --allow-flush && $# != 0 ]]; then exit 2; fi
+if [[ ${1:-} == --quick ]]; then
+    shift
+    set -- --input-len 4096 --concurrency 1 --num-prompts 3 "$@"
+fi
 for arg in "$@"; do
     case "${arg%%=*}" in --b|--ba|--bas|--base|--base-|--base-u|--base-ur|--base-url)
         echo "Use HOST and PORT instead of --base-url" >&2; exit 2 ;;
@@ -46,4 +50,4 @@ if [[ "$action" == --check ]]; then
     exec python3 check_hicache_hits.py "$base" --flush-hbm
 fi
 python3 -c 'import aiohttp' || { echo "Install aiohttp: python3 -m pip install aiohttp" >&2; exit 1; }
-exec python3 benchmark_prefix_cache.py --allow-flush --num-prompts 104 "$@" --base-url "$base"
+exec python3 benchmark_prefix_cache.py --allow-flush "$@" --base-url "$base"

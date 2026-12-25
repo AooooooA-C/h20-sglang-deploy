@@ -36,6 +36,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
 
     async def info(self, req):
         return web.json_response(dict(enable_hierarchical_cache=True, max_req_input_len=69632,
+                                      page_size=getattr(self, "page_size", 256),
                                       max_total_num_tokens=589824, max_running_requests=8))
 
     async def flush(self, req):
@@ -44,11 +45,16 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         key = os.getenv("SGLANG_ADMIN_API_KEY")
         if req.headers.get("Authorization") != ("Bearer " + key if key else None):
             raise web.HTTPForbidden()
+        had_device = bool(self.device)
         self.device.clear()
         if req.path == "/flush_cache":
             self.resets += 1
             self.host.clear()
             return web.Response(text="Cache flushed.\n")
+        if getattr(self, "missing_patch", False):
+            raise web.HTTPNotFound()
+        if not had_device:
+            return web.json_response(dict(reason="empty", unbacked_tokens=0))
         self.evictions += 1
         return web.json_response(dict(reason="evicted", unbacked_tokens=0))
 
@@ -116,9 +122,26 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unauthorized(self):
         self.reject_admin = True
-        with self.assertRaisesRegex(RuntimeError, "401.*--no-admin-key"):
+        with self.assertRaisesRegex(RuntimeError, "401.*SGLANG_ADMIN_API_KEY"):
             await run(options(self.args))
         self.assertEqual((self.resets, self.peak), (0, 0))
+        self.assertFalse(list(self.out.iterdir()))
+
+    async def test_missing_patch(self):
+        self.missing_patch = True
+        with self.assertRaisesRegex(RuntimeError, "patch_hbm.sh"):
+            await run(options(self.args))
+        self.assertFalse(list(self.out.iterdir()))
+        self.assertEqual(self.peak, 0)
+
+    async def test_server_alignment(self):
+        self.page_size = 64
+        args = self.args + ["--input-len", "4096", "--concurrency", "1", "--cache-source", "hbm"]
+        with self.assertRaisesRegex(ValueError, "page_size"):
+            await run(options(args + ["--align", "32"]))
+        self.assertEqual(self.resets, 0)
+        rows = await run(options(args))
+        self.assertEqual(rows[0]["prefix_tokens"], 3648)
 
     async def test_preflight(self):
         with self.assertRaisesRegex(ValueError, "max-running-requests"):

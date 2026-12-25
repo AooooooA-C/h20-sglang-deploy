@@ -50,7 +50,7 @@ if Path(hbm_control.__file__).resolve() != Path(sys.argv[1]).resolve():
     raise SystemExit("Imported a different SGLang installation")
 if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_OPTIONAL:
     raise SystemExit("Unexpected HBM route policy")
-print("Verified /flush_hbm_cache and ADMIN_OPTIONAL")
+print("Verified /flush_hbm_cache")
 PY
 }
 
@@ -114,4 +114,4 @@ else
     git apply --check "$patch" || true
     exit 1
 fi
-echo "Next: bash start_glm53_hicache.sh --background --no-admin-key"
+echo "Next: bash start_glm53_hicache.sh --background"

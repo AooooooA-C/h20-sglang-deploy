@@ -2,7 +2,7 @@
 
 SGLang v1.0.0 + HiCache，每卡主机缓存预算 128 GB。服务默认允许同时运行 **8 条请求**，启动一次即可对比并发 1 和 8。
 
-准备好带 NVIDIA Container Toolkit 的 Linux 独占测试机，将本仓库放在 `/home` 或 `/mnt` 下，可信模型权重放在 `/home/models/GLM-5.3-Flash`。从仓库根目录开始。已有容器可直接在容器内从第 2 步开始。
+准备好带 Docker 和 NVIDIA Container Toolkit 的 Linux 独占测试机，将本仓库放在 `/home` 或 `/mnt` 下，可信模型权重放在 `/home/models/GLM-5.3-Flash`。在宿主机进入仓库根目录。已有容器可直接在容器内从第 2 步开始。
 
 ## 1. 启动 Docker 容器
 
@@ -16,7 +16,7 @@ bash start_h20_container.sh
 
 ## 2. 打补丁
 
-先停止旧服务。看到 `Verified /flush_hbm_cache and ADMIN_OPTIONAL` 即可继续。已安装旧版补丁时，此命令会自动升级，重启服务后生效。
+先停止旧服务。看到 `Verified /flush_hbm_cache` 即可继续。已安装旧版补丁时，此命令会自动升级，重启服务后生效。
 
 ```bash
 bash patch_hbm.sh
@@ -27,12 +27,10 @@ bash patch_hbm.sh
 ## 3. 启动服务
 
 ```bash
-bash start_glm53_hicache.sh --background --no-admin-key
+bash start_glm53_hicache.sh --background
 ```
 
 默认地址为 `http://127.0.0.1:10010`。脚本打印日志路径和跟踪命令。等待日志出现 `The server is fired up and ready to roll!`。后台启动返回提示符时，模型可能还在加载。
-
-本机启动参数 `--no-admin-key` 会让新服务忽略终端中遗留的管理员密钥，只允许监听本机。若已启动的服务在 `/flush_cache` 返回 401，先正常停止旧服务，再执行上面的启动命令。只换压测终端不会改变运行中的服务。请勿把免密服务暴露到不可信网络。
 
 ## 4. 测性能
 
@@ -42,11 +40,13 @@ bash start_glm53_hicache.sh --background --no-admin-key
 bash run_benchmark.sh --allow-flush
 ```
 
-脚本先检查服务，再跑 **18 组**。每组预热 1 批，正式测 104 条，结果写入 `results/时间戳/summary.csv`。需要 Python 3.9+ 和 aiohttp 3.9+。
+脚本会检查容量和缓存接口，再跑 **18 组**。每组预热 1 批，正式测 104 条。打开 `results/时间戳/summary.csv`，按相同输入长度和并发比较 TTFT、吞吐和实际命中率。只有终端显示 `Completed 18/18` 才代表全部跑完。
 
 | 输入 | 输出 | 客户端并发 | 缓存场景 |
 |---|---|---|---|
-| 4K、32K、64K | 1 token | 1、8 | 未命中、HBM 命中、DRAM 命中 |
+| 4K、32K、64K | 1 token | 1、8 | 未命中、HBM 目标 90%、DRAM 目标 90% |
+
+按本机 256 token 页对齐后，4K 对齐目标为 87.5%，32K 和 64K 为 89.84%。以结果中的 `hbm_ratio` 和 `dram_ratio` 为准。
 
 <details>
 <summary>可选操作与故障排查</summary>
@@ -55,7 +55,7 @@ bash run_benchmark.sh --allow-flush
 |---|---|
 | 查看服务参数、最新日志的 TP0 缓存分配和服务 PID | `bash run_benchmark.sh --status` |
 | 仅验证 HBM 和 DRAM 回读，会驱逐 HBM | `bash run_benchmark.sh --check` |
-| 先跑一小组 | `bash run_benchmark.sh --allow-flush --input-len 4096 --concurrency 1 --num-prompts 3` |
+| 快速试跑 4K、并发 1 的三种场景 | `bash run_benchmark.sh --allow-flush --quick` |
 | 指定其他权重路径 | 在启动命令末尾加上模型目录 |
 | 预览启动参数 | `DRY_RUN=1 bash start_glm53_hicache.sh` |
 | 停止服务 | 核对最新日志中的 SERVER_PID 和进程命令后，向该 PID 发送 SIGTERM。不要误停启动脚本。 |
@@ -77,17 +77,17 @@ bash run_benchmark.sh --allow-flush
 
 ## 压测结果分析
 
-8 条无共享前缀的 64K 输入合计 524,288 tokens。按每条再留 1 个输出位置估算为 524,296 tokens。启动脚本默认将 GPU 池上限设为 589,824，给页对齐和调度留余量。该配置有待实机验证。启动后用 `/server_info` 检查实际容量，并重新核对主机池分配。下方历史实测容量仅对应原配置。
+8 条无共享前缀的 64K 输入合计 524,288 tokens。按每条再留 1 个输出位置估算为 524,296 tokens。启动脚本默认将 GPU 池上限设为 589,824，给页对齐和调度留余量。实机已确认服务端报告并发上限 8、GPU 池 589,824 tokens、页大小和 Mamba 跟踪间隔均为 256。完整压测仍需实机验证。启动后用 `/server_info` 检查实际容量，并重新核对主机池分配。下方历史实测容量仅对应原配置。
 
 并发 8 不保证单次前向计算恰好有 8 条请求。SGLang 会动态调度，且长输入按 4,096 token 分块预填充。输出只有 1 token 时尤其要区分客户端并发与实际批大小。若要对比服务端限流，分别设置 `MAX_RUNNING_REQUESTS=1` 和 `8` 并重启，保持客户端负载和 token 上限一致。
 
 `--check` 的复用请求包含 4,096 个共享 token 和 256 个新 token，完整复用时命中率为 94.12%。该脚本用于检查命中来源，不统计 90% 命中场景的性能。
 
-只测未命中与显存命中时指定 `--cache-source cold hbm`，省略 `--hit-ratio`。显式传入的 0 总会生成 cold 组，正比例用于选中的 hbm 和 dram 组。Python 脚本单独运行时每组默认 100 条，Bash 入口使用 104 条，建议选并发数的整倍数，否则最后一批并发较低，记录在 last_batch。
+只测未命中与显存命中时指定 `--cache-source cold hbm`，省略 `--hit-ratio`。显式传入的 0 总会生成 cold 组，正比例用于选中的 hbm 和 dram 组。每组默认 104 条。自定义请求数时建议选并发数的整倍数，否则最后一批并发较低，记录在 last_batch。
 
 同一 seed、长度和样本编号对应相同的完整输入，各样本前缀独立。cold 直接发送，hbm 每批先写入前缀，dram 每批先写入前缀再调用 /flush_hbm_cache。每条正式请求和预热批次均检查实际命中来源、数量和输出长度。出现混合命中、命中数不符或驱逐失败时停止，不将该组计入汇总。请先检查 requests.jsonl 末批及服务日志。
 
-| 输入 tokens | 目标 90% 按默认 --align 256 向下对齐 | 对齐后比例 |
+| 输入 tokens | 目标 90% 按服务端页大小 256 向下对齐 | 对齐后比例 |
 | ---: | ---: | ---: |
 | 4096 | 3584 | 87.5000% |
 | 32768 | 29440 | 89.8438% |
