@@ -3,10 +3,8 @@ import contextlib
 import io
 import json
 import os
-import tempfile
 import unittest
 import urllib.error
-from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -70,44 +68,39 @@ class DeviceTest(unittest.TestCase):
 
 class ClientTest(unittest.TestCase):
     def test_probe(self):
-        for use_data in (False,True):
-            calls = []
-            def serve(req, timeout):
-                path = req.selector
-                calls.append(path)
-                if path == '/flush_hbm_cache':
-                    self.assertEqual(req.get_method(), "POST")
-                    self.assertEqual(req.get_header("Authorization"), "Bearer test")
-                    if calls.count(path) == 1:
-                        raise urllib.error.HTTPError(req.full_url,409,"busy",{},io.BytesIO(b'{"reason":"busy"}'))
-                    return io.BytesIO(b'{"reason":"evicted"}')
-                self.assertIsNone(req.get_header("Authorization"))
-                if path == '/tokenize':
-                    return io.BytesIO(json.dumps(dict(tokens=list(range(4096)))).encode())
-                if path == '/server_info':
-                    return io.BytesIO(b'{"enable_hierarchical_cache":true,"max_total_num_tokens":294912,"max_req_input_len":69627}')
-                self.assertEqual(path,'/generate')
-                tokens = json.loads(req.data)["input_ids"]
-                n = calls.count(path)
-                if n==1:
-                    self.prefix = tokens
-                    self.assertEqual(len(tokens),3584 if use_data else 4096)
-                else:
-                    self.assertEqual(tokens[:len(self.prefix)],self.prefix)
-                hit = len(self.prefix) if n>1 else 0
-                meta = dict(prompt_tokens=len(tokens), completion_tokens=1, cached_tokens=hit,
-                            cached_tokens_details=dict(device=hit if n==2 else 0,host=hit if n==3 else 0))
-                return io.BytesIO(json.dumps(dict(meta_info=meta)).encode())
+        calls = []
+        def serve(req, timeout):
+            path = req.selector
+            calls.append(path)
+            if path == '/flush_hbm_cache':
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(req.get_header("Authorization"), "Bearer test")
+                if calls.count(path) == 1:
+                    raise urllib.error.HTTPError(req.full_url,409,"busy",{},io.BytesIO(b'{"reason":"busy"}'))
+                return io.BytesIO(b'{"reason":"evicted"}')
+            self.assertIsNone(req.get_header("Authorization"))
+            if path == '/server_info':
+                return io.BytesIO(b'{"enable_hierarchical_cache":true,"max_total_num_tokens":294912,"max_req_input_len":69627}')
+            self.assertEqual(path,'/generate')
+            tokens = json.loads(req.data)["input_ids"]
+            n = calls.count(path)
+            if n==1:
+                self.prefix = tokens
+                self.assertEqual(len(tokens),4096)
+            else:
+                self.assertEqual(tokens[:len(self.prefix)],self.prefix)
+            hit = len(self.prefix) if n>1 else 0
+            meta = dict(prompt_tokens=len(tokens), completion_tokens=1, cached_tokens=hit,
+                        cached_tokens_details=dict(device=hit if n==2 else 0,host=hit if n==3 else 0))
+            return io.BytesIO(json.dumps(dict(meta_info=meta)).encode())
 
-            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, SGLANG_ADMIN_API_KEY="test"), \
-                    patch.object(probe.urllib.request,'build_opener',return_value=NS(open=serve)), \
-                    patch.object(probe.time,"sleep"),contextlib.redirect_stdout(io.StringIO()) as output:
-                path = Path(tmp)/"probe.requests.jsonl"
-                path.write_text('{"question":"sample"}\n')
-                probe.probe("http://localhost",flush=True,aisbench=path if use_data else None)
-                self.assertIn("PASS:",output.getvalue())
-                self.assertEqual(calls.count("/generate"),3)
-                self.assertEqual(calls.count("/flush_hbm_cache"),2)
+        with patch.dict(os.environ, SGLANG_ADMIN_API_KEY="test"), \
+                patch.object(probe.urllib.request,'build_opener',return_value=NS(open=serve)), \
+                patch.object(probe.time,"sleep"),contextlib.redirect_stdout(io.StringIO()) as output:
+            probe.probe("http://localhost", flush=True)
+            self.assertIn("PASS:",output.getvalue())
+            self.assertEqual(calls.count("/generate"),3)
+            self.assertEqual(calls.count("/flush_hbm_cache"),2)
 
 
 if __name__=="__main__":

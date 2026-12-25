@@ -108,7 +108,9 @@ python3 check_hicache_hits.py "$BASE" --evict
 
 ### 用管理接口驱逐 HBM，省去长请求
 
-可选的 [POST /flush_hbm_cache 与 AISBench 数据验证](hbm/README.md) 需要重启服务并显式开启。它会驱逐整个实例可回收的 GPU 前缀及关联状态，保留已有的 HiCache 主机池。仅在独占压测实例使用。请勿用原生 `/flush_cache` 替代，后者也会重置 DRAM 缓存。
+可选的 [POST /flush_hbm_cache 与回读验证](hbm/README.md) 需要重启服务并显式开启。它会驱逐整个实例可回收的 GPU 前缀及关联状态，保留已有的 HiCache 主机池。仅在独占压测实例使用。请勿用原生 `/flush_cache` 替代，后者也会重置 DRAM 缓存。
+
+在容器内停止服务后，从本仓库根目录执行 `bash patch_hbm.sh`。脚本自动定位 SGLang v1.0.0 源码并校验补丁。用 `bash patch_hbm.sh check` 检查状态，用 `bash patch_hbm.sh revert` 回退。打补丁后按[启动说明](hbm/README.md)设置管理员密钥，保持 `ENABLE_HBM_FLUSH=0` 避免重复加载。
 
 ### 对比未命中、HBM 命中和 DRAM 命中
 

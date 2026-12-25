@@ -13,32 +13,16 @@
 
 ## 方式一 · 直接给容器内 SGLang 源码打补丁
 
-基于 [v1.0.0](https://github.com/sgl-project/sglang/tree/168f85b3a1d85935da845cef2dd7fdd777329db1)。先正常停止旧服务。在容器内进入本部署仓库根目录执行。脚本自动从 python3 实际导入的包定位源码，预期为 /sgl-workspace/sglang。需要 git 命令和可写的源码目录，镜像中可以没有 .git。若源码已修改，先备份改动。任一步报错都应先检查原因。
+先正常停止旧服务，在容器内进入本部署仓库根目录执行。保留仓库内的 hbm 目录，脚本会自动找到其中的补丁。
 
 ```bash
-PATCH="$PWD/hbm/sglang-v1.0.0-flush-hbm.patch"
-SGL_ROOT="$(python3 -c 'import pathlib, sglang; print(pathlib.Path(sglang.__file__).resolve().parents[2])')"
-echo "$SGL_ROOT"
-(
-  set -eu
-  cd "$SGL_ROOT"
-  python3 -c 'import sglang; assert sglang.__version__.split("+")[0] == "1.0.0"'
-  test -f python/sglang/srt/entrypoints/http_server.py
-  git apply --check "$PATCH"
-  git apply "$PATCH"
-  git apply -R --check "$PATCH"
-  python3 - <<'PY'
-from pathlib import Path
-from sglang.srt.managers import hbm_control
-from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
-assert Path(hbm_control.__file__).resolve() == Path("python/sglang/srt/managers/hbm_control.py").resolve()
-assert AUTH_LEVELS["/flush_hbm_cache"] == AuthLevel.ADMIN_FORCE
-print("Loaded", hbm_control.__file__)
-PY
-)
+bash patch_hbm.sh
 ```
 
-确认出现 Loaded 后，在同一终端启动。源码已包含接口，`ENABLE_HBM_FLUSH=0` 仅关闭临时加载。此时去掉环境变量不会移除接口。使用同一个 Python 环境的 sglang serve，无需重新编译 CUDA。仅在可信网络使用管理密钥。
+[patch_hbm.sh](../patch_hbm.sh) 默认执行 apply，使用 python3 定位 [SGLang v1.0.0](https://github.com/sgl-project/sglang/tree/168f85b3a1d85935da845cef2dd7fdd777329db1) 源码，预期为 /sgl-workspace/sglang。需要 git 命令和可写的源码目录，无需 .git 目录。脚本先检查补丁，应用后检查模块导入路径及管理员鉴权。新安装验证失败时会尝试撤销本次操作。重复运行不会重复打补丁。脚本不会停止或启动服务。
+
+- 仅检查状态可用 `bash patch_hbm.sh check`。输出 Not patched 表示可安装，Already patched 表示已经安装。若源码冲突，先检查本地修改。
+- 看到 Verified 后执行下方命令。源码已包含接口，`ENABLE_HBM_FLUSH=0` 仅关闭临时加载。仅在可信网络使用管理密钥。
 
 ```bash
 export SGLANG_ADMIN_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -49,11 +33,10 @@ ENABLE_HBM_FLUSH=0 HOST=127.0.0.1 PORT=10010 \
 python3 check_hicache_hits.py "$BASE" --flush-hbm
 ```
 
-回退时先停止服务，在上面设置过 PATCH 和 SGL_ROOT 的终端执行以下命令，然后按原方式重启。若检查失败，先核对源码是否有额外修改，勿强制覆盖。
+回退时先停止服务，再执行以下命令并按原方式重启。若检查失败，先核对源码修改，勿强制覆盖。
 
 ```bash
-git -C "$SGL_ROOT" apply -R --check "$PATCH" &&
-  git -C "$SGL_ROOT" apply -R "$PATCH"
+bash patch_hbm.sh revert
 ```
 
 ## 方式二 · 临时加载和验证
@@ -95,21 +78,9 @@ printf 'Authorization: Bearer %s\n' "$SGLANG_ADMIN_API_KEY" | \
 
 驱逐不能为尚未备份的条目补建 DRAM 副本。执行后发现异常不会自动回滚。主机池空闲量不变也无法证明每条数据都保留，必须检查实际回读。正式压测时，同批使用互相独立的前缀，避免前一个请求把后续请求的前缀带回 HBM。跨轮复用同一组前缀时，每轮测量前重新驱逐。预热、驱逐和等待时间均排除在 TTFT 和吞吐统计之外。
 
-## 使用 AISBench 自构数据
-
-按 [AISBench Prefix Cache 插件文档](https://github.com/AISBench/benchmark/blob/536490efd87b05885a4a60ea6884286e59e96855/docs/source_zh_cn/advanced_tutorials/prefix_cache.md) 安装并配置 scenario.json，选择相同的模型 tokenizer。可在独立环境离线生成，再把请求文件复制到测试容器。
-
-```bash
-ais-bench-prefix-cache prepare --mode text --scenario ./scenario.json
-# 在服务所在容器中，把路径换成实际生成的文件
-python3 check_hicache_hits.py "$BASE" --flush-hbm --aisbench-jsonl ./example.requests.jsonl
-```
-
-探针仅读取首行 question 文本，调用服务的 /tokenize，按实际长度的 90% 向下对齐到 256 tokens 构造预热前缀。4096 tokens 对应 3584 tokens（87.5%）。它只验证单条回读，不执行完整场景或统计 TTFT。该版本插件的在线 run 流程依赖 vLLM 接口，不能直接代替上述驱逐和分层计数检查。
-
 ## 离线检查
 
 ```bash
 python3 -m unittest -v test_flush_hbm
-python3 hbm/prepare.py --check-source /sgl-workspace/sglang/python/sglang
+bash patch_hbm.sh check
 ```

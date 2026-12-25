@@ -35,7 +35,7 @@ def flush_hbm(http, base, key):
             raise SystemExit(f"HBM flush HTTP {exc.code}: {detail}") from exc
 
 
-def probe(base, evict=False, flush=False, aisbench=None):
+def probe(base, evict=False, flush=False):
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     key = os.environ.get("SGLANG_ADMIN_API_KEY")
     if flush and not key:
@@ -80,21 +80,10 @@ def probe(base, evict=False, flush=False, aisbench=None):
         raise SystemExit("HiCache is disabled")
     cap = int(info["max_total_num_tokens"])
     print("GPU token capacity:", cap)
-    if aisbench:
-        with open(aisbench, encoding="utf-8-sig") as f:
-            question = json.loads(next(f))["question"]
-        if not isinstance(question, str):
-            raise SystemExit("Expected AISBench text requests.jsonl with a question string")
-        target = call("/tokenize", {"prompt": question, "add_special_tokens": False})["tokens"]
-        if len(target) < 512 or len(target) > int(info["max_req_input_len"]):
-            raise SystemExit("Check AISBench prompt length (minimum 512 tokens)")
-        prefix = target[:(len(target)*9//10//256)*256]
-        alternate = [30100 if target[len(prefix)] != 30100 else 30101] + tokens(255)
-    else:
-        prefix = tokens(4096)
-        target = prefix + [30101] + tokens(255)
-        alternate = [30100] + tokens(255)
-    send(prefix, "1 prime" if aisbench else "1 cold")
+    prefix = tokens(4096)
+    target = prefix + [30101] + tokens(255)
+    alternate = [30100] + tokens(255)
+    send(prefix, "1 cold")
     send(prefix + alternate, "2 immediate reuse")
     if evict:
         chunk = min(65536, int(info["max_req_input_len"]) - 1)
@@ -119,6 +108,5 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--evict", action="store_true", help="Disrupt GPU cache with long requests")
     mode.add_argument("--flush-hbm", action="store_true", help="Use the optional HBM admin endpoint")
-    parser.add_argument("--aisbench-jsonl", help="Probe the first question in an AISBench text requests.jsonl")
     args = parser.parse_args()
-    probe(args.base, args.evict, args.flush_hbm, args.aisbench_jsonl)
+    probe(args.base, args.evict, args.flush_hbm)
