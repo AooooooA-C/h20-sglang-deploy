@@ -8,7 +8,9 @@ import os
 import random
 import statistics
 import time
+from collections import Counter
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -25,7 +27,9 @@ def options(argv=None):
                    default=["cold", "hbm", "dram"])
     p.add_argument("--hit-ratio", type=float, nargs="+", help="0 selects cold, positive ratios select hbm/dram")
     p.add_argument("--align", type=int, help="Prefix alignment, defaults to server page_size")
-    p.add_argument("--num-prompts", type=int, default=104, help="Measured requests per case")
+    count = p.add_mutually_exclusive_group()
+    count.add_argument("--repeat", type=int, help="Measured batches per case (default: 5)")
+    count.add_argument("--num-prompts", type=int, help="Fixed measured requests per case instead of --repeat")
     p.add_argument("--warmup-batches", type=int, default=1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--output-dir", type=Path, default=Path("results"))
@@ -36,31 +40,85 @@ def options(argv=None):
     if (url.scheme not in ("https", "http") or not url.hostname or url.username is not None
             or url.path or url.query or url.fragment):
         p.error("Expected http(s)://host:port")
-    if min(*a.input_len, *a.concurrency, a.num_prompts) <= 0 or a.warmup_batches < 0:
-        p.error("Lengths, concurrency, alignment and sample count must be positive")
-    if a.num_prompts < max(a.concurrency):
+    if a.num_prompts is None and a.repeat is None:
+        a.repeat = 5
+    samples = a.repeat if a.repeat is not None else a.num_prompts
+    if min(*a.input_len, *a.concurrency, samples) <= 0 or a.warmup_batches < 0:
+        p.error("Lengths, concurrency and sample count must be positive")
+    if a.num_prompts is not None and a.num_prompts < max(a.concurrency):
         p.error("--num-prompts must cover at least one full batch per concurrency")
     if a.hit_ratio is None:
         a.hit_ratio = ([0] if "cold" in a.cache_source else []) + ([.9] if set(a.cache_source)-{"cold"} else [])
     if any(not 0 <= r < 1 for r in a.hit_ratio):
         p.error("Expected 0 <= hit ratio < 1")
     if not a.allow_flush:
-        p.error("Dedicated server required: --allow-flush resets both HBM and DRAM before each case")
+        p.error("Dedicated server required: --allow-flush resets instance-wide caches")
     return a
+
+
+def prefix_plan(n, c, ratio, count, align):
+    """Round once per measured case, then distribute whole pages cumulatively."""
+    if not ratio:
+        return [(0, 0)] * count
+    # Reserve a non-shared suffix; never mix zero-hit rows into a hit case.
+    cap = (n - 1) // align
+    if cap < 1:
+        raise ValueError("Input must fit a cached page and a unique suffix")
+    target = Fraction(str(ratio)) * n * count / align
+    units = math.floor(target + Fraction(1, 2))
+    if not count <= units <= cap * count:
+        raise ValueError(f"Target {ratio} is not reachable with {n} tokens and alignment {align}")
+    # Each distinct length gets its own primed states. Never rely on a longer
+    # Mamba prefix also being reusable at an intermediate checkpoint.
+    plan, previous = [], 0
+    slots = Counter()
+    for j in range(count):
+        if j % c == 0:
+            slots.clear()
+        total = ((j+1)*units + count//2) // count
+        length = (total-previous)*align
+        plan.append((length, slots[length]))
+        slots[length] += 1
+        previous = total
+    return plan
 
 
 def cases(a):
     for n in a.input_len:
         for c in a.concurrency:
             for r in a.hit_ratio:
-                k = int(n * r) // a.align * a.align
-                if r and not k:
-                    raise ValueError("Aligned prefix is empty. Check --align and --hit-ratio")
-                sources = ["cold"] if not r else [s for s in a.cache_source if s != "cold"]
+                count = a.num_prompts or a.repeat*c
+                plan = prefix_plan(n, c, r, count, a.align)
+                sources = ["cold"] if not r else [s for s in ("hbm", "dram") if s in a.cache_source]
                 if not sources:
                     raise ValueError("Positive hit ratio requires hbm or dram")
                 for source in sources:
-                    yield n, c, source, r, k
+                    yield n, c, source, r, plan
+
+
+def tokens(seed, length, serial):
+    """Give every branch a unique leading token sequence, including warmups."""
+    ids = random.Random(seed).choices(range(1000, 30000), k=length)
+    for i in range(length):
+        serial, digit = divmod(serial, 14500)
+        ids[i] = 1000 + digit + (14500 if serial else 0)
+        if not serial:
+            return ids
+    raise ValueError("Too few suffix tokens for unique request IDs")
+
+
+def make_prefixes(a, spec):
+    n, c, _, r, plan = spec
+    groups = sorted(set(plan)) if r else []
+    return {group: tokens(f"{a.seed}/{n}/{c}/{r}/{group}", group[0], idx)
+            for idx, group in enumerate(groups)}
+
+
+async def prime(session, prefixes, c):
+    groups = list(prefixes.values())
+    for i in range(0, len(groups), c):
+        await asyncio.gather(*(request(session, payload(ids, False), len(ids), False)
+                               for ids in groups[i:i+c]))
 
 
 def payload(ids, stream):
@@ -152,10 +210,13 @@ def percentile(values, p):
 
 
 def summarize(spec, rows, elapsed):
-    n, c, source, r, k = spec
+    n, c, source, r, plan = spec
+    lengths = [k for k, _ in plan]
     times = sorted(row["ttft_ms"] for row in rows)
     rate = len(rows)/elapsed
-    return dict(input_len=n, concurrency=c, source=source, target_ratio=r, prefix_tokens=k,
+    return dict(input_len=n, concurrency=c, source=source, target_ratio=r,
+                prefix_tokens=statistics.mean(lengths), prefix_min=min(lengths), prefix_max=max(lengths),
+                planned_ratio=sum(lengths)/(n*len(rows)), batches=math.ceil(len(rows)/c),
                 requests=len(rows), last_batch=len(rows) % c or c, measured_s=elapsed,
                 **{name+"_ratio": sum(row[name] for row in rows)/(n*len(rows))
                    for name in ("hbm", "dram", "storage", "miss")},
@@ -165,47 +226,53 @@ def summarize(spec, rows, elapsed):
                 uncached_input_tok_s=sum(row["miss"] for row in rows)/elapsed)
 
 
-async def measure(session, a, spec, raw):
-    n, c, source, r, k = spec
-    print(f"input={n} C={c} {source} target={r:.2%} aligned={k/n:.2%}", flush=True)
-    rows, elapsed = [], 0.
-    expected = (k if source == "hbm" else 0, k if source == "dram" else 0, 0)
-    for i in range(-a.warmup_batches*c, a.num_prompts, c):
-        size = min(c, a.num_prompts-i)
-        prompts = []
-        for j in range(i, i+size):
-            rng = random.Random(f"{a.seed}/{n}/{j}")
-            prompts.append(rng.choices(range(1000, 30000), k=n))
-        bodies = [payload(ids, True) for ids in prompts]
-        if k:
-            await asyncio.gather(*(request(session, payload(ids[:k], False), k, False)
-                                   for ids in prompts))
-            if source == "dram":
-                await reset(session, True)
+async def measure(session, a, spec, raw, prefixes):
+    n, c, source, r, plan = spec
+    count = len(plan)
+    planned = sum(k for k, _ in plan)/(n*count)
+    print(f"input={n} C={c} {source} requests={count} target={r:.2%} aligned={planned:.4%}", flush=True)
+    rows, elapsed, evict_s = [], 0., 0.
+    for i in range(-a.warmup_batches*c, count, c):
+        # Warmups reuse the first full batch's plan but not its suffixes.
+        groups = plan[:c] if i < 0 else plan[i:i+c]
+        bodies = []
+        for j, group in enumerate(groups, i):
+            serial = 2*(j+a.warmup_batches*c) + int(source == "dram")
+            suffix = tokens(f"{a.seed}/{n}/{source}/{j}", n-group[0], serial)
+            bodies.append(payload(prefixes.get(group, []) + suffix, True))
+        if source == "dram":
+            evict_start = time.perf_counter()
+            await reset(session, True)
+            evict_s += time.perf_counter() - evict_start
         start = time.perf_counter()
         batch = await asyncio.gather(*(request(session, b, n, True) for b in bodies))
         seconds = time.perf_counter()-start
         bad = []
-        for j, row in enumerate(batch, i):
+        for j, ((k, slot), row) in enumerate(zip(groups, batch), i):
+            expected = (k if source == "hbm" else 0, k if source == "dram" else 0, 0)
             actual = (row["hbm"], row["dram"], row["storage"])
             row.update(miss=n-row["cached"], valid=actual == expected and row["cached"] == k)
             raw.write(json.dumps(dict(input_len=n, concurrency=c, source=source, target_ratio=r,
-                                      prefix_tokens=k, index=j, warmup=i < 0, batch_size=size,
+                                      prefix_tokens=k, prefix_group=f"{k}/{slot}" if k else None,
+                                      index=j, warmup=i < 0, batch_size=len(groups),
                                       batch_s=seconds, **row))+"\n")
             if not row["valid"]:
-                bad.append((j, actual, row["cached"]))
+                bad.append((j, expected, actual, row["cached"]))
         raw.flush()
         if bad:
-            raise RuntimeError(f"Expected (HBM, DRAM, storage)={expected}, got (index, counts, cached)={bad}")
+            raise RuntimeError(f"Expected (HBM, DRAM, storage) mismatch: (index, expected, actual, cached)={bad}")
         if i >= 0:
             elapsed += seconds
             rows.extend(batch)
             if len(rows) % (10*c) == 0:
-                print(f"  {len(rows)}/{a.num_prompts}", flush=True)
-    return summarize(spec, rows, elapsed)
+                print(f"  {len(rows)}/{count}", flush=True)
+    result = summarize(spec, rows, elapsed)
+    result["evict_s"] = evict_s
+    return result
 
 
 async def run(a):
+    started = time.perf_counter()
     async with aiohttp.ClientSession(base_url=a.base_url, timeout=aiohttp.ClientTimeout(total=1200),
                                      connector=aiohttp.TCPConnector(limit=max(a.concurrency))) as session:
         async with session.get("/server_info", allow_redirects=False) as resp:
@@ -219,11 +286,13 @@ async def run(a):
         if a.align <= 0 or (page > 0 and a.align % page):
             raise ValueError(f"Choose a positive --align compatible with server page_size={page}")
         plan = list(cases(a))
-        for n, c, *_ in plan:
+        for n, c, source, _, groups in plan:
             if n >= int(info["max_req_input_len"]) or (n+a.output_len)*c > int(info["max_total_num_tokens"]):
                 raise ValueError(f"Insufficient context or GPU tokens for {n} x {c}. Check server limits.")
             if info.get("max_running_requests") and c > int(info["max_running_requests"]):
                 raise ValueError(f"Increase server --max-running-requests to at least {c}")
+            if source != "cold" and sum(k for k, _ in set(groups)) > int(info["max_total_num_tokens"]):
+                raise ValueError(f"Prefix groups exceed GPU capacity for {n} x {c}")
         # Use the first case's reset to verify access before writing any results.
         await reset(session, False)
         if any(spec[2] == "dram" for spec in plan):
@@ -232,19 +301,33 @@ async def run(a):
         out.mkdir(parents=True)
         print("Results:", out, flush=True)
         config = {key: val for key, val in vars(a).items() if key not in ("base_url", "output_dir")}
+        config["workload"] = "reused_prefix_groups_v1"
         config["server"] = {key: info.get(key) for key in ("served_model_name", "version", "tp_size",
                             "max_running_requests", "max_total_num_tokens", "max_req_input_len", "page_size",
                             "hicache_size", "hicache_write_policy", "hicache_io_backend", "hicache_mem_layout",
                             "mamba_radix_cache_strategy", "mamba_track_interval")}
         (out/"config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-        results = []
+        results, previous, prefixes = [], None, {}
         with (out/"requests.jsonl").open("w", encoding="utf-8") as raw, \
              (out/"summary.csv").open("w", newline="", encoding="utf-8") as csvfile:
             for index, spec in enumerate(plan, 1):
-                if index > 1:
+                n, c, source, r, groups = spec
+                reuse = source == "dram" and previous == (n, c, "hbm", r)
+                if index > 1 and not reuse:
                     await reset(session, False)
                 print(f"[{index}/{len(plan)}]", end=" ", flush=True)
-                result = await measure(session, a, spec, raw)
+                prime_s = 0.
+                if not reuse:
+                    prefixes = make_prefixes(a, spec)
+                    if prefixes:
+                        print(f"Priming {len(prefixes)} prefixes for {n} C={c}", flush=True)
+                        prime_start = time.perf_counter()
+                        await prime(session, prefixes, c)
+                        prime_s = time.perf_counter() - prime_start
+                result = await measure(session, a, spec, raw, prefixes)
+                result.update(primed_groups=0 if reuse else len(prefixes), reused_hbm_plan=reuse,
+                              prime_s=prime_s)
+                previous = (n, c, source, r)
                 if not results:
                     writer = csv.DictWriter(csvfile, fieldnames=list(result))
                     writer.writeheader()
@@ -252,10 +335,10 @@ async def run(a):
                 writer.writerow(result)
                 csvfile.flush()
                 (out/"summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
-                print("  mean={ttft_mean_ms:.2f} ms P99={ttft_p99_ms:.2f} ms "
+                print("  mean={ttft_mean_ms:.2f} ms P50={ttft_p50_ms:.2f} ms "
                       "{req_s:.3f} req/s {input_tok_s:.1f} input tok/s "
                       "HBM={hbm_ratio:.2%} DRAM={dram_ratio:.2%}".format(**result), flush=True)
-        print(f"Completed {len(results)}/{len(plan)}  {out/'summary.csv'}", flush=True)
+        print(f"Completed {len(results)}/{len(plan)} in {time.perf_counter()-started:.1f}s  {out/'summary.csv'}", flush=True)
         return results
 
 

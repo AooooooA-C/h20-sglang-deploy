@@ -8,14 +8,18 @@ host="${HOST:-127.0.0.1}"
 base="http://$host:$PORT"
 case "${1:-}" in
     --allow-flush|--check|--status) action="$1"; shift ;;
-    *) echo "Usage: bash run_benchmark.sh --status | --check | --allow-flush [benchmark options]" >&2
+    *) echo "Usage: bash run_benchmark.sh --status | --check | --allow-flush [--quick] [--repeat N | --num-prompts N] [benchmark options]" >&2
        echo "Only --status leaves the caches alone. --check evicts HBM. --allow-flush resets both tiers." >&2
        exit 2 ;;
 esac
 if [[ "$action" != --allow-flush && $# != 0 ]]; then exit 2; fi
 if [[ ${1:-} == --quick ]]; then
     shift
-    set -- --input-len 4096 --concurrency 1 --num-prompts 3 "$@"
+    quick_count=(--repeat 3)
+    for arg in "$@"; do
+        case "${arg%%=*}" in --repeat|--num-prompts) quick_count=() ;; esac
+    done
+    set -- --input-len 4096 --concurrency 1 "${quick_count[@]}" "$@"
 fi
 for arg in "$@"; do
     case "${arg%%=*}" in --b|--ba|--bas|--base|--base-|--base-u|--base-ur|--base-url)

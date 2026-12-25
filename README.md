@@ -36,19 +36,29 @@ bash start_glm53_hicache.sh --background
 
 ## 4. 测性能
 
-**仅在独占实例运行。每组测试开始时会清空整个实例的 HBM 和 DRAM 缓存。**
+**仅在独占实例运行。压测会清空整个实例的缓存。请勿与业务流量共用服务。**
 
 ```bash
 bash run_benchmark.sh --allow-flush
 ```
 
-脚本会检查容量和缓存接口，再跑 **18 组**。每组预热 1 批，正式测 104 条。打开 `results/时间戳/summary.csv`，按相同输入长度和并发比较 TTFT、吞吐和实际命中率。只有终端显示 `Completed 18/18` 才代表全部跑完。
+脚本会检查容量和缓存接口，再跑 **18 组**。每组预热 1 批、正式测 **5 批**。并发 1 每组测 5 条，并发 8 每组测 40 条，共 405 条正式请求。打开 `results/时间戳/summary.csv`，按相同输入长度和并发比较 TTFT、吞吐和实际命中率。只有终端显示 `Completed 18/18` 才代表全部跑完。
 
 | 输入 | 输出 | 客户端并发 | 缓存场景 |
 |---|---|---|---|
 | 4K、32K、64K | 1 token | 1、8 | 未命中、HBM 目标 90%、DRAM 目标 90% |
 
-按本机 256 token 页对齐后，4K 对齐目标为 87.5%，32K 和 64K 为 89.84%。以结果中的 `hbm_ratio` 和 `dram_ratio` 为准。
+默认按每组正式请求的总输入量分配命中页。当前 256-token 页配置下，三种输入长度的组目标都能达到 90%。实际比例看 `hbm_ratio` 和 `dram_ratio`。默认样本少，优先比较平均 TTFT、P50 和吞吐，P99 仅供参考。
+
+| 可选测试 | 命令 |
+|---|---|
+| 只测冷请求 | `bash run_benchmark.sh --allow-flush --cache-source cold` |
+| 只测 HBM | `bash run_benchmark.sh --allow-flush --cache-source hbm` |
+| 只测 DRAM，自动预埋 | `bash run_benchmark.sh --allow-flush --cache-source dram` |
+| 每组重复 10 批 | `bash run_benchmark.sh --allow-flush --repeat 10` |
+| 每组固定 104 条正式请求 | `bash run_benchmark.sh --allow-flush --num-prompts 104` |
+
+`--repeat` 和 `--num-prompts` 二选一。所有模式都维持客户端分批并发，等本批全部返回后再发下一批。
 
 <details>
 <summary>可选操作与故障排查</summary>
@@ -118,7 +128,7 @@ bash run_benchmark.sh --allow-flush
 
 1. 每次切换方案前先停止上一轮服务。保持模型权重、镜像、输入长度、并发、请求数和随机种子一致。
 2. 服务就绪后执行第 4 步。建议按方案分目录保存，例如 A 用 `bash run_benchmark.sh --allow-flush --output-dir results/A`，其他轮替换目录名。每轮保留对应的启动日志，四轮共 72 组。
-3. 在各自的 `summary.csv` 中按 `input_len`、`concurrency` 和 `source` 匹配行，先核对 `hbm_ratio`、`dram_ratio`，再对比 `ttft_mean_ms`、`ttft_p99_ms`、`req_s` 和 `input_tok_s`。
+3. 在各自的 `summary.csv` 中按 `input_len`、`concurrency` 和 `source` 匹配行，先核对 `hbm_ratio`、`dram_ratio`，再对比 `ttft_mean_ms`、`ttft_p50_ms`、`req_s` 和 `input_tok_s`。
 4. **A 对 B、C 对 D** 比较 Q8 的影响。**A 对 C、B 对 D** 比较显式启用 BCG 与自动策略的差异。原始基线与 A 同时改变了 EP、MoE、Mamba 和图策略，只适合比较整套配置。
 
 ## 压测结果分析
@@ -129,18 +139,34 @@ bash run_benchmark.sh --allow-flush
 
 `--check` 的复用请求包含 4,096 个共享 token 和 256 个新 token，完整复用时命中率为 94.12%。该脚本用于检查命中来源，不统计 90% 命中场景的性能。
 
-只测未命中与显存命中时指定 `--cache-source cold hbm`，省略 `--hit-ratio`。显式传入的 0 总会生成 cold 组，正比例用于选中的 hbm 和 dram 组。每组默认 104 条。自定义请求数时建议选并发数的整倍数，否则最后一批并发较低，记录在 last_batch。
+### 前缀复用与三阶段测试
 
-同一 seed、长度和样本编号对应相同的完整输入，各样本前缀独立。cold 直接发送，hbm 每批先写入前缀，dram 每批先写入前缀再调用 /flush_hbm_cache。每条正式请求和预热批次均检查实际命中来源、数量和输出长度。出现混合命中、命中数不符或驱逐失败时停止，不将该组计入汇总。请先检查 requests.jsonl 末批及服务日志。
+每个输入长度、并发组合按 Cold → HBM → DRAM 运行，可以只选其中一个或多个阶段。同一随机种子和配置可复现请求。新版本采用固定前缀工作集，与旧版逐条独立预埋的负载不同。对照方案应使用同一版脚本和参数。
 
-| 输入 tokens | 目标 90% 按服务端页大小 256 向下对齐 | 对齐后比例 |
-| ---: | ---: | ---: |
-| 4096 | 3584 | 87.5000% |
-| 32768 | 29440 | 89.8438% |
-| 65536 | 58880 | 89.8438% |
+1. **Cold** 清空两层缓存，使用彼此独立的输入，每条必须命中 0 token。
+2. **HBM** 清空两层后一次性预埋所需前缀，每批复用这些前缀。同批各请求使用不同前缀，每次请求的后缀都不同。命中必须全部来自设备。
+3. **DRAM** 紧接相同配置的 HBM 阶段时沿用已写入的主机备份。单独运行时先清空两层，再自行预埋。每批（含预热批）发送前都调用 `/flush_hbm_cache`。只接受完整命中指定主机前缀且 HBM、存储命中均为 0 的结果。
+
+按默认配置，整轮只需 33 条前缀写入，DRAM 阶段实际驱逐 36 次，另有 1 次空池接口检查。启动预热和正式批次都逐条校验来源、命中数和输出长度。混合命中、丢失前缀或多命中旧后缀时停止，不把失败组写入汇总。
+
+### 为什么每条请求的前缀长度会不同
+
+先将本组正式请求的目标命中总量就近取整到完整页，再沿请求顺序均匀分配。预热批不参与分配比例统计。以下为默认 5 批、页大小 256 的计划。每个长度都有独立前缀，避免依赖长前缀的中间 Mamba 检查点。
+
+| 输入 tokens | 短 / 长前缀 tokens | 并发 1 短 / 长条数 | 并发 8 短 / 长条数 | 组计划命中率 |
+|---:|---:|---:|---:|---:|
+| 4096 | 3584 / 3840 | 3 / 2 | 24 / 16 | 90% |
+| 32768 | 29440 / 29696 | 4 / 1 | 32 / 8 | 90% |
+| 65536 | 58880 / 59136 | 3 / 2 | 24 / 16 | 90% |
+
+指定 `--num-prompts` 时允许最后一批不足并发上限，记录在 `last_batch`。此时按页取整后不一定正好 90%，例如 4K、104 条为 90.024%。指定 `--hit-ratio` 时 0 生成 Cold 组，正比例用于选中的 HBM 和 DRAM 阶段。
+
+### 如何读结果
 
 每次运行写入独立的 `results/时间戳/`。config.json 记录配置，requests.jsonl 包含逐请求计数和 TTFT，summary.csv 与 summary.json 每完成一组就更新。比例列取值为 0 到 1。
 
+- `requests.jsonl` 的 `prefix_tokens` 是单条计划命中长度，`prefix_group` 标识组内复用的前缀。汇总的 `prefix_tokens` 是平均值，`prefix_min` 和 `prefix_max` 是范围，`planned_ratio` 为按页对齐的组目标。
+- `primed_groups` 为本阶段新写入的前缀数，`reused_hbm_plan` 表示是否沿用上个 HBM 阶段的预埋。`prime_s` 为写入请求耗时，`evict_s` 为本阶段 HBM 驱逐和重试耗时。两者均不计入 `measured_s`。终端最后显示整轮墙钟时间。
 - TTFT 从客户端开始发送已序列化的请求到收到首个含输出 token 的 /generate 流事件，包含网络与排队。汇总 Mean、P50、P90、P99，单位毫秒。
 - 每批同时发出 C 条请求，等全部流结束再准备下一批。客户端并发与服务端实际调度批大小可能不同。吞吐分母为各正式批次耗时之和，排除构造、预热、重置和驱逐。此指标反映分批请求的吞吐。
 - req_s 为请求每秒，input_tok_s 包含命中部分，uncached_input_tok_s 只计未命中输入。每请求输出 1 token，output_tok_s 与 req_s 相等。

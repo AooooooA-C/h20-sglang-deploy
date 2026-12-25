@@ -11,13 +11,15 @@ from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from benchmark_prefix_cache import options, run, percentile
+from benchmark_prefix_cache import options, run, percentile, prefix_plan, cases
 
 
 class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.device, self.host = {}, {}
         self.resets = self.evictions = 0
+        self.primes = 0
+        self.branches = set()
         self.mixed = False
         self.active = self.peak = 0
         app = web.Application()
@@ -50,6 +52,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         if req.path == "/flush_cache":
             self.resets += 1
             self.host.clear()
+            self.branches.clear()
             return web.Response(text="Cache flushed.\n")
         if getattr(self, "missing_patch", False):
             raise web.HTTPNotFound()
@@ -64,6 +67,8 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         key = tuple(ids[:32])
         meta = dict(prompt_tokens=len(ids), completion_tokens=1)
         if not obj["stream"]:
+            self.primes += 1
+            self.assertNotIn(key, self.host)
             self.device[key] = self.host[key] = ids
             return web.json_response({"meta_info": meta})
         self.active += 1
@@ -76,7 +81,14 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         k = len(prefix)
         device = k if key in self.device else int(self.mixed and k > 0)
         meta.update(cached_tokens=k, cached_tokens_details=dict(device=device, host=k-device))
-        self.device[key] = self.host[key] = ids
+        if k:
+            # A reused suffix would hit more than the intended prefix.
+            branch = (key, ids[k])
+            if branch in self.branches:
+                meta["cached_tokens"] = len(ids)
+                meta["cached_tokens_details"] = dict(device=len(ids), host=0)
+            self.branches.add(branch)
+        self.device[key] = self.host[key] = prefix or ids
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(req)
         await response.write(b'data: {"meta_info":{"completion_tokens":0}}\n\n')
@@ -89,7 +101,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
     async def test_matrix(self):
         with contextlib.redirect_stdout(io.StringIO()):
             rows = await run(options(self.args))
-        self.assertEqual((len(rows), self.resets, self.evictions, self.peak), (18, 18, 27, 8))
+        self.assertEqual((len(rows), self.resets, self.evictions, self.peak), (18, 12, 27, 8))
         folder = next(self.out.iterdir())
         self.assertEqual(json.loads((folder/"summary.json").read_text()), rows)
         self.assertEqual(len((folder/"summary.csv").read_text().splitlines()), 19)
@@ -117,7 +129,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
                                             "--warmup-batches", "1"]))
         self.assertEqual(rows[0]["last_batch"], 1)
         self.assertEqual(rows[0]["requests"], 9)
-        self.assertEqual(rows[0]["hbm_ratio"], .875)
+        self.assertEqual(rows[0]["hbm_ratio"], 130/144)
         self.assertEqual(percentile([1, 3], .5), 2)
 
     async def test_unauthorized(self):
@@ -141,7 +153,45 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
             await run(options(args + ["--align", "32"]))
         self.assertEqual(self.resets, 0)
         rows = await run(options(args))
-        self.assertEqual(rows[0]["prefix_tokens"], 3648)
+        self.assertEqual(rows[0]["prefix_tokens"], 461*64/8)
+
+    def test_default_plan(self):
+        opts = options(self.args[:4] + ["--allow-flush", "--align", "256"])
+        plan = list(cases(opts))
+        self.assertEqual(len(plan), 18)
+        self.assertEqual(sum(len(p) for *_, p in plan), 405)
+        for n, c, source, r, p in plan:
+            self.assertEqual(len(p), 5*c)
+            self.assertAlmostEqual(sum(k for k, _ in p)/(n*len(p)), r)
+            if source != "cold":
+                for i in range(0, len(p), c):
+                    self.assertEqual(len(set(p[i:i+c])), c)
+                self.assertTrue(all(k % 256 == 0 and 0 < k < n for k, _ in p))
+        lengths = [k for k, _ in prefix_plan(4096, 8, .9, 104, 256)]
+        self.assertEqual((lengths.count(3584), lengths.count(3840)), (62, 42))
+
+    async def test_paired_reuse(self):
+        args = self.args[:4] + ["--input-len", "4096", "--allow-flush"]
+        rows = await run(options(args))
+        self.assertEqual((self.resets, self.primes, self.evictions), (4, 11, 12))
+        self.assertEqual([r["requests"] for r in rows], [5]*3 + [40]*3)
+        for row in rows:
+            self.assertEqual(row["batches"], 5)
+            self.assertEqual(row["reused_hbm_plan"], row["source"] == "dram")
+            self.assertEqual(row["hbm_ratio"] + row["dram_ratio"], row["target_ratio"])
+        raw = next(self.out.glob("*/requests.jsonl")).read_text().splitlines()
+        self.assertEqual(len(raw), 162)
+        self.assertTrue(all(json.loads(line)["valid"] for line in raw))
+
+    async def test_dram_standalone(self):
+        args = self.args[:4] + ["--allow-flush", "--input-len", "4096", "--concurrency", "8",
+                               "--cache-source", "dram", "--repeat", "2"]
+        rows = await run(options(args))
+        self.assertEqual((self.resets, self.evictions), (1, 3))
+        self.assertEqual(self.primes, rows[0]["primed_groups"])
+        self.assertEqual(rows[0]["requests"], 16)
+        self.assertFalse(rows[0]["reused_hbm_plan"])
+        self.assertEqual(rows[0]["dram_ratio"], 230/256)
 
     async def test_preflight(self):
         with self.assertRaisesRegex(ValueError, "max-running-requests"):
