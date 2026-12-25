@@ -2,12 +2,20 @@
 set -euo pipefail
 
 background=0
-if [[ ${1:-} == --background ]]; then
-    background=1
+while [[ ${1:-} == --* ]]; do
+    case "$1" in
+        --background) background=1 ;;
+        --no-admin-key)
+            case "${HOST:-127.0.0.1}" in
+                127.0.0.1|localhost) unset SGLANG_ADMIN_API_KEY ;;
+                *) echo "--no-admin-key requires HOST=127.0.0.1 or localhost" >&2; exit 2 ;;
+            esac ;;
+        *) break ;;
+    esac
     shift
-fi
+done
 if [[ $# -gt 1 || ${1:-} == --* ]]; then
-    echo "Usage: bash $0 [--background] [/path/to/GLM-5.3-Flash]" >&2
+    echo "Usage: bash $0 [--background] [--no-admin-key] [/path/to/GLM-5.3-Flash]" >&2
     exit 1
 fi
 MODEL_PATH="${1:-${MODEL_PATH:-/home/models/GLM-5.3-Flash}}"
@@ -48,6 +56,11 @@ args=(
 )
 printf '%q ' PYTHONUNBUFFERED=1 sglang serve "${args[@]}"
 echo
+if [[ -n ${SGLANG_ADMIN_API_KEY:-} ]]; then
+    echo "Admin key inherited. Cache requests need the same key. For local keyless startup use --no-admin-key."
+else
+    echo "No admin key inherited."
+fi
 if [[ ${DRY_RUN:-0} == 1 ]]; then exit 0; fi
 
 mkdir -p "$LOG_PATH"

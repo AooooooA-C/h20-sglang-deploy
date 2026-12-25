@@ -114,4 +114,4 @@ else
     git apply --check "$patch" || true
     exit 1
 fi
-echo "Next: bash start_glm53_hicache.sh --background"
+echo "Next: bash start_glm53_hicache.sh --background --no-admin-key"

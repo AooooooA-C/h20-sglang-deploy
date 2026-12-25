@@ -27,12 +27,12 @@ bash patch_hbm.sh
 ## 3. 启动服务
 
 ```bash
-bash start_glm53_hicache.sh --background
+bash start_glm53_hicache.sh --background --no-admin-key
 ```
 
 默认地址为 `http://127.0.0.1:10010`。脚本打印日志路径和跟踪命令。等待日志出现 `The server is fired up and ready to roll!`。后台启动返回提示符时，模型可能还在加载。
 
-默认无需密钥，服务只监听本机。若之前在当前终端设置过管理员密钥，建议在新终端进入容器操作。请勿把免密服务暴露到不可信网络，能访问端口的客户端可以清空缓存。
+本机启动参数 `--no-admin-key` 会让新服务忽略终端中遗留的管理员密钥，只允许监听本机。若已启动的服务在 `/flush_cache` 返回 401，先正常停止旧服务，再执行上面的启动命令。只换压测终端不会改变运行中的服务。请勿把免密服务暴露到不可信网络。
 
 ## 4. 测性能
 

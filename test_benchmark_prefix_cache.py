@@ -39,6 +39,8 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
                                       max_total_num_tokens=589824, max_running_requests=8))
 
     async def flush(self, req):
+        if getattr(self, "reject_admin", False):
+            raise web.HTTPUnauthorized()
         key = os.getenv("SGLANG_ADMIN_API_KEY")
         if req.headers.get("Authorization") != ("Bearer " + key if key else None):
             raise web.HTTPForbidden()
@@ -111,6 +113,12 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["requests"], 9)
         self.assertEqual(rows[0]["hbm_ratio"], .875)
         self.assertEqual(percentile([1, 3], .5), 2)
+
+    async def test_unauthorized(self):
+        self.reject_admin = True
+        with self.assertRaisesRegex(RuntimeError, "401.*--no-admin-key"):
+            await run(options(self.args))
+        self.assertEqual((self.resets, self.peak), (0, 0))
 
     async def test_preflight(self):
         with self.assertRaisesRegex(ValueError, "max-running-requests"):

@@ -119,6 +119,13 @@ async def reset(session, hbm_only):
     while True:
         async with session.post(path, headers=headers, allow_redirects=False) as resp:
             text = await resp.text()
+            if resp.status == 401:
+                raise RuntimeError(
+                    f"{path} HTTP 401: server requires a matching key. "
+                    "Use the launch shell with the original key, or stop the local server "
+                    "and restart with bash start_glm53_hicache.sh --background --no-admin-key. "
+                    "Changing the client environment cannot change a running server."
+                )
             if resp.status == 200:
                 if hbm_only:
                     report = json.loads(text)
