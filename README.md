@@ -26,6 +26,8 @@ bash patch_hbm.sh
 
 ## 3. 启动服务
 
+首次部署可先用下面的原始基线。要比较 TileLang、Q8 和 Breakable CUDA Graph，改用[高吞吐方案对照](#高吞吐方案对照)中的一条启动命令。每次只运行一个服务。
+
 ```bash
 bash start_glm53_hicache.sh --background
 ```
@@ -61,9 +63,9 @@ bash run_benchmark.sh --allow-flush
 | 停止服务 | 核对最新日志中的 SERVER_PID 和进程命令后，向该 PID 发送 SIGTERM。不要误停启动脚本。 |
 | 检查或回退补丁 | `bash patch_hbm.sh check` 或停服后执行 `bash patch_hbm.sh revert` |
 
-脚本会尝试将当前进程的 memlock 提高至 unlimited，检查权重、版本、GPU 数和 cgroup 内存上限。命令行路径优先于 MODEL_PATH，默认路径为 /home/models/GLM-5.3-Flash。每次启动单独写入 `logs/glm53_hicache_年月日_时分秒_进程号.log`。文件名使用容器时间，脚本打印实际路径。
+启动脚本会尝试将当前进程的 memlock 提高至 unlimited，检查权重、版本、GPU 数和 cgroup 内存上限。命令行路径优先于 MODEL_PATH，默认路径为 /home/models/GLM-5.3-Flash。每次启动单独写入 `logs/`，文件名含容器时间和进程号。高吞吐脚本还会在文件名中标注配置、Prefill 后端和图模式。
 
-日志末尾的 EXIT 行记录预检查或服务阶段、退出码及启动脚本收到的信号。前台 Ctrl+C 通常对应 SIGINT，服务自行处理信号后也可能返回 0。后台应停止 SERVER_PID 对应的进程，保留启动脚本以记录退出状态。若启动脚本被 SIGKILL 强制终止、容器突然停止或日志无法写入，可能没有 EXIT 行。
+原始基线脚本在日志末尾记录 EXIT 行，包含退出阶段、退出码和启动脚本收到的信号。高吞吐脚本直接启动服务，不追加 EXIT 行。停止后台服务前先核对日志中的 SERVER_PID。前台 Ctrl+C 通常对应 SIGINT。
 
 | 接口 | 如何判断 |
 | --- | --- |
@@ -74,6 +76,50 @@ bash run_benchmark.sh --allow-flush
 短请求返回 `cached_tokens: 0` 和 `cached_tokens_details: null` 属于正常情况。没有命中时 SGLang 不提供分层计数，无法据此判断 HiCache 是否启用。用 `--check` 验证长前缀。首次请求的延迟不作为稳态压测结果。验证期间保持服务运行，Ctrl+C 会停止前台服务。
 
 </details>
+
+## 高吞吐方案对照
+
+第 3 步使用的 [原始基线脚本](start_glm53_hicache.sh) 用于复现已有测试。下面的 [高吞吐脚本](start_glm53_high_throughput.sh) 参考 [SGLang v1.0.0 的 H200 高吞吐配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/src/snippets/configs/zai-org/glm-5.3-flash.jsx#L1331-L1352)。**在 H20 上建议先跑 A，再跑 B**。四种方案已做命令预览，尚未在 H20 上完成性能验证。
+
+### 每轮选择一条启动命令
+
+| 方案 | 启动命令 | `--dsa-prefill-backend` | `--cuda-graph-backend-prefill` |
+|---|---|---|---|
+| A · TileLang | `bash start_glm53_high_throughput.sh --background` | `tilelang` | 自动 |
+| B · Q8 | `bash start_glm53_high_throughput.sh --background --q8` | `flashmla_sparse_q8` | 自动 |
+| C · TileLang + BCG | `bash start_glm53_high_throughput.sh --background --bcg` | `tilelang` | `breakable` |
+| D · Q8 + BCG | `bash start_glm53_high_throughput.sh --background --q8 --bcg` | `flashmla_sparse_q8` | `breakable` |
+
+- **Q8** 只改变稀疏 Prefill 的计算路径。B 和 D 要求 SM90 及支持该算子的 SGLang 构建。四组都用 BF16 存储 KV，Decode 都用 TileLang。[Q8 实现说明](https://github.com/sgl-project/sglang/pull/41790)
+- **BCG** 指 Breakable CUDA Graph。`--bcg` 只指定 Prefill 图后端。表中“自动”表示脚本未传该参数，实际选择由 SGLang 决定。结合启动日志和目标批次的 `cuda graph` 字段确认是否执行了图。
+
+### 原始基线、A–D 与 Cookbook 的参数差异
+
+| SGLang 参数 | 原始基线 | H20 方案 A–D | 加 `--cookbook` 后 |
+|---|---|---|---|
+| `--tp-size` / `--ep-size` | 8 / 自动 | 8 / 8 | 8 / 8 |
+| `--moe-runner-backend` | 自动 | `deep_gemm` | `deep_gemm` |
+| `--mamba-full-memory-ratio` | 自动 | 0.9 | 0.9 |
+| `--kv-cache-dtype` | 自动，实测 BF16 | `bfloat16` | `bfloat16` |
+| DSA Prefill / Decode | TileLang / TileLang | 按上表 / TileLang | 按上表 / TileLang |
+| CUDA Graph Prefill / Decode | 两阶段显式关闭 | 按上表 / 自动 | 按上表 / 自动 |
+| `--enable-hierarchical-cache` / `--hicache-size` | 开启 / 128 GB 每卡 | 开启 / 128 GB 每卡 | 开启 / 32 GB 每卡 |
+| `--hicache-write-policy` / `--hicache-io-backend` / `--hicache-mem-layout` | `write_through` / `kernel` / `page_first` | 同原始基线 | 自动 |
+| `--context-length` / `--max-total-tokens` | 69632 / 589824 | 69632 / 589824 | 自动 |
+| `--max-running-requests` / `--chunked-prefill-size` | 8 / 4096 | 8 / 4096 | 自动 |
+| `--mem-fraction-static` | 0.80 | 0.80 | 自动 |
+| `--enable-metrics` | 开启 | 开启 | 未指定 |
+| `--served-model-name` | `GLM-5.3-Flash` | `GLM-5.3-Flash` | 未指定 |
+| `--trust-remote-code` | 开启 | 未指定 | 未指定 |
+
+`--cookbook` 可叠加到 A–D 任一命令。例如 `bash start_glm53_high_throughput.sh --background --cookbook --q8 --bcg` 对应 H200 高吞吐模板的 Q8、BCG、L1 + L2 组合。切换后先用 `bash run_benchmark.sh --status` 核对实际容量、并发和写策略。自动配置未必满足 8 条独立 64K 输入的预算。给高吞吐启动命令加 `--dry-run` 可只打印完整参数。
+
+### 如何比较结果
+
+1. 每次切换方案前先停止上一轮服务。保持模型权重、镜像、输入长度、并发、请求数和随机种子一致。
+2. 服务就绪后执行第 4 步。建议按方案分目录保存，例如 A 用 `bash run_benchmark.sh --allow-flush --output-dir results/A`，其他轮替换目录名。每轮保留对应的启动日志，四轮共 72 组。
+3. 在各自的 `summary.csv` 中按 `input_len`、`concurrency` 和 `source` 匹配行，先核对 `hbm_ratio`、`dram_ratio`，再对比 `ttft_mean_ms`、`ttft_p99_ms`、`req_s` 和 `input_tok_s`。
+4. **A 对 B、C 对 D** 比较 Q8 的影响。**A 对 C、B 对 D** 比较显式启用 BCG 与自动策略的差异。原始基线与 A 同时改变了 EP、MoE、Mamba 和图策略，只适合比较整套配置。
 
 ## 压测结果分析
 
@@ -148,7 +194,7 @@ TP8 的各 rank 共同处理同一批序列。物理内存可以跨 rank 相加�
 
 **验证 DRAM 命中**  连续重复一条 64K 请求可能直接命中 GPU。先预热目标前缀，等待写入主机池，再调用 `/flush_hbm_cache`。旧版探针的 `--evict` 则用不同前缀的请求对 GPU 池施加容量压力。最后重发带目标前缀的请求，检查 `/generate` 返回的 `meta_info.cached_tokens_details`。仅当 `device=0`、`host` 达到目标且 `storage` 为 0 或缺省时，才将该次复用归为纯 DRAM 命中。测试 90% 时，按整组的 `Σ host / Σ prompt_tokens` 核验，预热和驱逐请求不参与统计。
 
-## 当前默认配置与排查
+## 原始基线默认配置与排查
 
 | 参数 | 默认值 |
 |---|---|
