@@ -104,6 +104,23 @@ else:
     print('WARNING: cgroup limit unavailable')
 PY
 
+if [[ ${ENABLE_HBM_FLUSH:-0} == 1 ]]; then
+    : "${SGLANG_ADMIN_API_KEY:?Set a private SGLANG_ADMIN_API_KEY for the HBM endpoint}"
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    overlay="$(python3 "$SCRIPT_DIR/hbm/prepare.py")"
+    export PYTHONPATH="$overlay${PYTHONPATH:+:$PYTHONPATH}"
+    python3 - "$overlay" <<'PY'
+from pathlib import Path
+import sys
+import sglang.srt.managers.hbm_control as hbm
+from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
+if Path(hbm.__file__).resolve().parents[3] != Path(sys.argv[1]).resolve():
+    sys.exit("Unexpected SGLang overlay path")
+if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_FORCE:
+    sys.exit("HBM admin authentication missing")
+print("HBM overlay:", sys.argv[1])
+PY
+fi
 phase=serve
 if [[ -n ${GLM_RUN_LOG:-} ]]; then
     PYTHONUNBUFFERED=1 sglang serve "${args[@]}" &

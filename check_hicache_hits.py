@@ -2,13 +2,44 @@
 import argparse
 import json
 import math
+import os
 import random
 import time
+import urllib.error
 import urllib.request
 
 
-def probe(base, evict=False):
-    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def flush_hbm(http, base, key):
+    url = base.rstrip("/") + "/flush_hbm_cache"
+    deadline = time.monotonic() + 60
+    while True:
+        req = urllib.request.Request(url, method="POST",
+                                     headers={"Authorization": "Bearer " + key})
+        try:
+            with http.open(req, timeout=120) as response:
+                result = json.load(response)
+            if result.get("reason") not in {"evicted", "empty"}:
+                raise SystemExit("Unexpected HBM flush response")
+            return result
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(2048).decode(errors="replace")
+            if exc.code == 409 and time.monotonic() < deadline:
+                if json.loads(detail).get("reason") in {"busy", "protected"}:
+                    time.sleep(.5)
+                    continue
+            raise SystemExit(f"HBM flush HTTP {exc.code}: {detail}") from exc
+
+
+def probe(base, evict=False, flush=False, aisbench=None):
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    key = os.environ.get("SGLANG_ADMIN_API_KEY")
+    if flush and not key:
+        raise SystemExit("Set SGLANG_ADMIN_API_KEY in this terminal")
 
     def call(path, payload=None):
         req = urllib.request.Request(
@@ -49,9 +80,22 @@ def probe(base, evict=False):
         raise SystemExit("HiCache is disabled")
     cap = int(info["max_total_num_tokens"])
     print("GPU token capacity:", cap)
-    prefix = tokens(4096)
-    send(prefix, "1 cold")
-    send(prefix + [30100] + tokens(255), "2 immediate reuse")
+    if aisbench:
+        with open(aisbench, encoding="utf-8-sig") as f:
+            question = json.loads(next(f))["question"]
+        if not isinstance(question, str):
+            raise SystemExit("Expected AISBench text requests.jsonl with a question string")
+        target = call("/tokenize", {"prompt": question, "add_special_tokens": False})["tokens"]
+        if len(target) < 512 or len(target) > int(info["max_req_input_len"]):
+            raise SystemExit("Check AISBench prompt length (minimum 512 tokens)")
+        prefix = target[:(len(target)*9//10//256)*256]
+        alternate = [30100 if target[len(prefix)] != 30100 else 30101] + tokens(255)
+    else:
+        prefix = tokens(4096)
+        target = prefix + [30101] + tokens(255)
+        alternate = [30100] + tokens(255)
+    send(prefix, "1 prime" if aisbench else "1 cold")
+    send(prefix + alternate, "2 immediate reuse")
     if evict:
         chunk = min(65536, int(info["max_req_input_len"]) - 1)
         count = math.ceil(cap / chunk) + 1
@@ -60,15 +104,21 @@ def probe(base, evict=False):
             print(f"Eviction pressure {i+1}/{count} ({chunk} tokens)", flush=True)
             send(tokens(chunk))
         time.sleep(3)
-        hits = send(prefix + [30101] + tokens(255), "3 after pressure")
+    if flush:
+        print("HBM eviction:", flush_hbm(http, base, key), flush=True)
+    if evict or flush:
+        hits = send(target, "3 after eviction")
         if hits != (0, len(prefix), 0):
             raise SystemExit("Pure DRAM reuse of the full prefix was not confirmed.")
-        print("PASS: 4096 prefix tokens loaded from DRAM")
+        print(f"PASS: {len(prefix)} prefix tokens loaded from DRAM")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="SGLang base URL without /v1")
-    parser.add_argument("--evict", action="store_true", help="Disrupt GPU cache with long requests")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--evict", action="store_true", help="Disrupt GPU cache with long requests")
+    mode.add_argument("--flush-hbm", action="store_true", help="Use the optional HBM admin endpoint")
+    parser.add_argument("--aisbench-jsonl", help="Probe the first question in an AISBench text requests.jsonl")
     args = parser.parse_args()
-    probe(args.base, args.evict)
+    probe(args.base, args.evict, args.flush_hbm, args.aisbench_jsonl)

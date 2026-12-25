@@ -96,6 +96,10 @@ python3 check_hicache_hits.py "$BASE" --evict
 
 复用请求包含 4,096 个共享 token 和 256 个新 token，完整复用时命中率为 94.12%。该脚本用于检查命中来源，不统计 90% 命中场景的性能。
 
+### 用管理接口驱逐 HBM，省去长请求
+
+可选的 [POST /flush_hbm_cache 与 AISBench 数据验证](hbm/README.md) 需要重启服务并显式开启。它会驱逐整个实例可回收的 GPU 前缀及关联状态，保留已有的 HiCache 主机池。仅在独占压测实例使用。请勿用原生 `/flush_cache` 替代，后者也会重置 DRAM 缓存。
+
 ## 4. 实机启动记录与缓存容量
 
 2026-12-24，单机 8 张 H20-3e、SGLang v1.0.0、GLM-5.3-Flash、TP8。TP0–TP7 的缓存分配日志一致，随后服务返回 HTTP 200 并报告就绪。**每个 TP rank 的 HiCache 主机池合计约 128.76 GB，整机约 1,030.08 GB。** 这次日志确认了缓存初始化，尚未验证 DRAM 回读、90% 前缀命中率、吞吐或 TTFT。
