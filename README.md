@@ -69,22 +69,32 @@ PORT=10010 MAX_RUNNING_REQUESTS=8 MAX_TOTAL_TOKENS=589824 \
 
 ## 3. 在宿主机另开终端验证
 
+将 BASE 改成实际监听地址和端口，末尾不加 `/v1`。以下三条命令检查服务是否可用。
+
 ```bash
-curl -fsS http://127.0.0.1:30000/health
-curl -fsS http://127.0.0.1:30000/v1/models
-curl -fsS http://127.0.0.1:30000/generate \
+BASE=http://127.0.0.1:30000
+curl --noproxy '*' -fsS -o /dev/null -w 'health HTTP %{http_code}\n' "$BASE/health"
+curl --noproxy '*' -fsS "$BASE/v1/models" | python3 -m json.tool
+curl --noproxy '*' -fsS "$BASE/generate" \
   -H 'Content-Type: application/json' \
-  -d '{"text":"北京是中国的","sampling_params":{"temperature":0,"max_new_tokens":1,"ignore_eos":true}}'
+  -d '{"text":"北京是中国的","sampling_params":{"temperature":0,"max_new_tokens":1,"ignore_eos":true}}' |
+  python3 -m json.tool
 ```
 
-检查响应的 meta_info.completion_tokens 是否为 1。首次请求只检查服务可用性。验证 DRAM 回读还需先写入前缀、驱逐显存中的对应缓存，再检查 cached_tokens_details.host 大于 0 且 device 为 0。使用 Ctrl+C 停止前台服务，容器可继续复用。
+| 接口 | 如何判断 |
+| --- | --- |
+| `/health` | 应显示 `health HTTP 200`。SGLang v1.0.0 成功时响应正文为空，省去 `-w` 时可能看不到任何输出。 |
+| `/v1/models` | 检查 `data[0].id` 为 `GLM-5.3-Flash`，本配置的 `max_model_len` 为 69632。 |
+| `/generate` | 检查 `meta_info.completion_tokens` 为 1。一次实测中输入为 3 tokens，输出“首都”对应 1 token。具体文字可变。 |
+
+短请求返回 `cached_tokens: 0` 和 `cached_tokens_details: null` 属于正常情况。没有命中时 SGLang 不提供分层计数，无法据此判断 HiCache 是否启用。下节用长前缀验证缓存。首次请求的延迟不作为稳态压测结果。验证期间保持服务运行，Ctrl+C 会停止前台服务。
 
 ### 区分 HBM 命中与 DRAM 回读
 
 在仓库目录运行 [check_hicache_hits.py](check_hicache_hits.py)，只依赖 Python 3 标准库。将地址改成服务实际监听的 IP 和端口，末尾不加 `/v1`。
 
 ```bash
-BASE=http://127.0.0.1:30000
+# 沿用上面已验证的 BASE
 # 写入随机前缀后立即复用，观察第二条请求的 HBM 命中数
 python3 check_hicache_hits.py "$BASE"
 
