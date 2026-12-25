@@ -100,6 +100,43 @@ python3 check_hicache_hits.py "$BASE" --evict
 
 可选的 [POST /flush_hbm_cache 与 AISBench 数据验证](hbm/README.md) 需要重启服务并显式开启。它会驱逐整个实例可回收的 GPU 前缀及关联状态，保留已有的 HiCache 主机池。仅在独占压测实例使用。请勿用原生 `/flush_cache` 替代，后者也会重置 DRAM 缓存。
 
+### 对比未命中、HBM 命中和 DRAM 命中
+
+`benchmark_prefix_cache.py` 独立生成 token 序列，只依赖 Python 3.9+ 和 aiohttp 3.9+。使用独占测试实例。**每组开始都会调用 /flush_cache 清空整个实例的 HBM 和 DRAM 前缀缓存**，因此必须显式传入 `--allow-flush`。DRAM 场景还需按 [扩展说明](hbm/README.md) 开启 ENABLE_HBM_FLUSH=1，并在客户端使用与服务相同的 SGLANG_ADMIN_API_KEY。仅对可信地址发送管理请求。
+
+```bash
+# 在容器内执行，按实际监听地址调整 BASE
+BASE=http://127.0.0.1:10010
+python3 -c 'import aiohttp; print(aiohttp.__version__)'
+# 如未安装，执行 python3 -m pip install 'aiohttp>=3.9,<4'
+
+# 先验证 4K、单并发的三种路径
+python3 benchmark_prefix_cache.py --base-url "$BASE" --allow-flush \
+  --input-len 4096 --concurrency 1 --num-prompts 3
+
+# 18 组正式对比。先按上文配置 MAX_RUNNING_REQUESTS=8 和 MAX_TOTAL_TOKENS=589824
+python3 benchmark_prefix_cache.py --base-url "$BASE" --allow-flush \
+  --input-len 4096 32768 65536 --output-len 1 --concurrency 1 8 \
+  --cache-source cold hbm dram --hit-ratio 0 0.9 \
+  --num-prompts 104 --warmup-batches 1 --seed 42
+```
+
+只测未命中与显存命中时指定 `--cache-source cold hbm`，省略 `--hit-ratio`。显式传入的 0 总会生成 cold 组，正比例用于选中的 hbm 和 dram 组。每组默认 100 条，建议选并发数的整倍数，否则最后一批并发较低，记录在 last_batch。
+
+同一 seed、长度和样本编号对应相同的完整输入，各样本前缀独立。cold 直接发送，hbm 每批先写入前缀，dram 每批先写入前缀再调用 /flush_hbm_cache。每条正式请求和预热批次均检查实际命中来源、数量和输出长度。出现混合命中、命中数不符或驱逐失败时停止，不将该组计入汇总。请先检查 requests.jsonl 末批及服务日志。
+
+| 输入 tokens | 目标 90% 按默认 --align 256 向下对齐 | 对齐后比例 |
+| ---: | ---: | ---: |
+| 4096 | 3584 | 87.5000% |
+| 32768 | 29440 | 89.8438% |
+| 65536 | 58880 | 89.8438% |
+
+每次运行写入独立的 `results/时间戳/`。config.json 记录配置，requests.jsonl 包含逐请求计数和 TTFT，summary.csv 与 summary.json 每完成一组就更新。比例列取值为 0 到 1。
+
+- TTFT 从客户端开始发送已序列化的请求到收到首个含输出 token 的 /generate 流事件，包含网络与排队。汇总 Mean、P50、P90、P99，单位毫秒。
+- 每批同时发出 C 条请求，等全部流结束再准备下一批。客户端并发与服务端实际调度批大小可能不同。吞吐分母为各正式批次耗时之和，排除构造、预热、重置和驱逐。此指标反映分批请求的吞吐。
+- req_s 为请求每秒，input_tok_s 包含命中部分，uncached_input_tok_s 只计未命中输入。每请求输出 1 token，output_tok_s 与 req_s 相等。
+
 ## 4. 实机启动记录与缓存容量
 
 2026-12-24，单机 8 张 H20-3e、SGLang v1.0.0、GLM-5.3-Flash、TP8。TP0–TP7 的缓存分配日志一致，随后服务返回 HTTP 200 并报告就绪。**每个 TP rank 的 HiCache 主机池合计约 128.76 GB，整机约 1,030.08 GB。** 这次日志确认了缓存初始化，尚未验证 DRAM 回读、90% 前缀命中率、吞吐或 TTFT。

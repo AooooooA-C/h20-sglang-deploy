@@ -1,0 +1,118 @@
+import asyncio
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from benchmark_prefix_cache import options, run, percentile
+
+
+class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.device, self.host = {}, {}
+        self.resets = self.evictions = 0
+        self.mixed = False
+        self.active = self.peak = 0
+        app = web.Application()
+        app.router.add_get("/server_info", self.info)
+        app.router.add_post("/flush_cache", self.flush)
+        app.router.add_post("/flush_hbm_cache", self.flush)
+        app.router.add_post("/generate", self.generate)
+        self.server = TestServer(app)
+        await self.server.start_server()
+        self.addAsyncCleanup(self.server.close)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.args = ["--base-url", str(self.server.make_url("/")), "--output-dir", tmp.name,
+                     "--num-prompts", "8", "--allow-flush", "--warmup-batches", "0"]
+
+    async def info(self, req):
+        return web.json_response(dict(enable_hierarchical_cache=True, max_req_input_len=69632,
+                                      max_total_num_tokens=589824, max_running_requests=8))
+
+    async def flush(self, req):
+        if req.headers.get("Authorization") != "Bearer testing":
+            raise web.HTTPForbidden()
+        self.device.clear()
+        if req.path == "/flush_cache":
+            self.resets += 1
+            self.host.clear()
+            return web.Response(text="Cache flushed.\n")
+        self.evictions += 1
+        return web.json_response(dict(reason="evicted", unbacked_tokens=0))
+
+    async def generate(self, req):
+        obj = await req.json()
+        ids = obj["input_ids"]
+        key = tuple(ids[:32])
+        meta = dict(prompt_tokens=len(ids), completion_tokens=1)
+        if not obj["stream"]:
+            self.device[key] = self.host[key] = ids
+            return web.json_response({"meta_info": meta})
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        await asyncio.sleep(.002)
+        self.active -= 1
+        prefix = self.host.get(key, [])
+        if ids[:len(prefix)] != prefix:
+            raise web.HTTPBadRequest()
+        k = len(prefix)
+        device = k if key in self.device else int(self.mixed and k > 0)
+        meta.update(cached_tokens=k, cached_tokens_details=dict(device=device, host=k-device))
+        self.device[key] = self.host[key] = ids
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(req)
+        await response.write(b'data: {"meta_info":{"completion_tokens":0}}\n\n')
+        data = json.dumps({"meta_info": meta}).encode()
+        await response.write(b"data: " + data + b"\n\n")
+        await response.write(b"data: [DONE]\n\n")
+        return response
+
+    @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="testing")
+    async def test_matrix(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = await run(options(self.args))
+        self.assertEqual((len(rows), self.resets, self.evictions, self.peak), (18, 18, 27, 8))
+        folder = next(self.out.iterdir())
+        self.assertEqual(json.loads((folder/"summary.json").read_text()), rows)
+        self.assertEqual(len((folder/"summary.csv").read_text().splitlines()), 19)
+        for row in rows:
+            self.assertEqual(row["requests"], 8)
+            self.assertAlmostEqual(row["req_s"]*row["measured_s"], 8)
+            self.assertGreater(row["ttft_mean_ms"], 0)
+            for tier in ["hbm", "dram"]:
+                expected = row["prefix_tokens"]/row["input_len"] if row["source"] == tier else 0
+                self.assertEqual(row[tier+"_ratio"], expected)
+
+    @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="testing")
+    async def test_wrong_source(self):
+        self.mixed = True
+        with self.assertRaisesRegex(RuntimeError, "Expected .HBM"):
+            await run(options(self.args + ["--input-len", "4096", "--cache-source", "dram"]))
+        folder = next(self.out.iterdir())
+        self.assertFalse(json.loads((folder/"requests.jsonl").read_text())["valid"])
+        self.assertFalse((folder/"summary.json").exists())
+
+    @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="testing")
+    async def test_partial_and_warmup(self):
+        rows = await run(options(self.args + ["--input-len", "4096", "--concurrency", "8",
+                                            "--num-prompts", "9", "--cache-source", "hbm",
+                                            "--warmup-batches", "1"]))
+        self.assertEqual(rows[0]["last_batch"], 1)
+        self.assertEqual(rows[0]["requests"], 9)
+        self.assertEqual(rows[0]["hbm_ratio"], .875)
+        self.assertEqual(percentile([1, 3], .5), 2)
+
+    async def test_preflight(self):
+        with self.assertRaisesRegex(ValueError, "max-running-requests"):
+            await run(options(self.args + ["--concurrency", "9", "--num-prompts", "9",
+                                           "--input-len", "4096", "--cache-source", "cold"]))
+        self.assertEqual(self.resets, 0)
