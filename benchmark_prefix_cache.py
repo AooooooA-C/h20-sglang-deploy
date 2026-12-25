@@ -197,7 +197,7 @@ async def measure(session, a, spec, raw):
 async def run(a):
     plan = list(cases(a))
     if any(s[2] == "dram" for s in plan) and not os.getenv("SGLANG_ADMIN_API_KEY"):
-        raise ValueError("DRAM needs ENABLE_HBM_FLUSH=1 and SGLANG_ADMIN_API_KEY")
+        raise ValueError("DRAM needs /flush_hbm_cache and SGLANG_ADMIN_API_KEY")
     async with aiohttp.ClientSession(base_url=a.base_url, timeout=aiohttp.ClientTimeout(total=1200),
                                      connector=aiohttp.TCPConnector(limit=max(a.concurrency))) as session:
         async with session.get("/server_info", allow_redirects=False) as resp:

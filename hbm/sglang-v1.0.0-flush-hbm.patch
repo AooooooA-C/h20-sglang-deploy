@@ -1,0 +1,234 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -1057,6 +1057,12 @@
+         raise ValueError("decision_layout is set only by /v1/systemone")
+ 
+ 
++@app.post("/flush_hbm_cache")
++async def flush_hbm_cache():
++    ret = await _global_state.tokenizer_manager.flush_hbm_cache()
++    return Response(content=ret.payload, status_code=ret.status, media_type="application/json")
++
++
+ @app.api_route("/flush_cache", methods=["GET", "POST"])
+ async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
+     """Flush the radix cache."""
+diff --git a/python/sglang/srt/managers/hbm_control.py b/python/sglang/srt/managers/hbm_control.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/managers/hbm_control.py
+@@ -0,0 +1,107 @@
++"""Scheduler-side HBM eviction for SGLang 1.0.0 GLM HiCache, one DP/PP group."""
++import logging
++
++log = logging.getLogger(__name__)
++
++
++def _snapshot(cache, state_pool):
++    return {
++        "device_tokens": int(cache.full_evictable_size()),
++        "device_states": int(cache.mamba_evictable_size()),
++        "protected_tokens": int(cache.full_protected_size()),
++        "protected_states": int(cache.mamba_protected_size()),
++        "host_free_tokens": int(cache.cache_controller.mem_pool_host.available_size()),
++        "host_free_states": int(state_pool.available_size()),
++    }
++
++
++def _step(scheduler, gather, params_cls, state_name):
++    # All TP ranks enter both decisions together. Never evict on one rank
++    # while another still has running work or outstanding D2H copies.
++    cache = scheduler.tree_cache
++    try:
++        if not scheduler.is_fully_idle() or scheduler.flush_wrapper._pending is not None:
++            local = (409, "busy", {})
++        else:
++            state_pool = cache.host_pool_group.get_pool(state_name)
++            before = _snapshot(cache, state_pool)
++            if before["protected_tokens"] or before["protected_states"]:
++                local = (409, "protected", before)
++            else:
++                local = (200, "ready", before)
++    except Exception:
++        log.exception("HBM flush preflight failed")
++        local = (500, "preflight_failed", {})
++    votes = gather(local)
++    for status, reason, data in votes:
++        if status != 200:
++            return status, {"reason": reason, "before": data, "mutated": False}
++    if any(v != votes[0] for v in votes):
++        return 409, {"reason": "rank_mismatch", "mutated": False}
++    before = votes[0][2]
++    try:
++        # Normal eviction handles associated indexer and state references.
++        # Do not reset the radix tree, allocator, or host pools.
++        cache._hbm_probe_dropped = 0
++        try:
++            if before["device_tokens"] or before["device_states"]:
++                cache.evict(params_cls(num_tokens=before["device_tokens"],
++                                       mamba_num=before["device_states"]))
++            dropped = cache._hbm_probe_dropped
++        finally:
++            del cache._hbm_probe_dropped
++        after = _snapshot(cache, state_pool)
++        local = (after, dropped)
++    except Exception:
++        log.exception("HBM eviction failed; check the worker logs")
++        local = (None, None)
++    results = gather(local)
++    after, dropped = results[0]
++    report = {"before": before, "after": after, "tp_ranks": len(results),
++              "unbacked_tokens": dropped}
++    if any(r != results[0] for r in results) or after is None:
++        return 500, dict(report, reason="rank_mismatch_or_eviction_error")
++    if any(after[k] != before[k] for k in ("host_free_tokens", "host_free_states")):
++        return 500, dict(report, reason="host_pool_changed")
++    if dropped or any(after[k] for k in ("device_tokens", "device_states",
++                                         "protected_tokens", "protected_states")):
++        return 422, dict(report, reason="unbacked_or_remaining_entries")
++    return 200, dict(report, reason="evicted" if before["device_tokens"] or
++                     before["device_states"] else "empty")
++
++
++def handle(scheduler):
++    import json
++    import torch.distributed as dist
++    from sglang.srt.disaggregation.mode import DisaggregationMode
++    from sglang.srt.runtime_context import get_parallel
++    from sglang.srt.managers.io_struct import FlushHbmReqOutput
++    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
++    from sglang.srt.mem_cache.hicache_storage import PoolName
++    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
++
++    parallel = get_parallel()
++    cache = scheduler.tree_cache
++    group = scheduler.tp_cpu_group
++
++    def gather(value):
++        if parallel.tp_size == 1:
++            return [value]
++        items = [None] * dist.get_world_size(group)
++        dist.all_gather_object(items, value, group=group)
++        return items
++
++    # Only local, static, cache-mode write-through GLM-style FULL+MAMBA.
++    if (parallel.pp_size != 1 or parallel.num_dp_ranks != 1
++            or scheduler.disaggregation_mode != DisaggregationMode.NULL
++            or not scheduler.enable_hierarchical_cache
++            or not isinstance(cache, UnifiedRadixCache)
++            or cache.disable or cache.linker is not None or cache.enable_storage
++            or cache.host_memory_mode != "cache" or cache.cache_controller is None
++            or cache.cache_controller.write_policy != "write_through"
++            or not cache.is_mamba_enabled or cache.supports_swa()
++            or cache.host_pool_group is None):
++        status, report = 400, {"reason": "unsupported_cache_or_topology"}
++    else:
++        status, report = _step(scheduler, gather, EvictParams, PoolName.MAMBA)
++    return FlushHbmReqOutput(status=status, payload=json.dumps(report))
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -2044,6 +2044,15 @@
+     pooled_hidden_states: Optional[List[Optional[torch.Tensor]]] = None
+ 
+ 
++class FlushHbmReqInput(BaseReq, kw_only=True):
++    pass
++
++
++class FlushHbmReqOutput(BaseReq, kw_only=True):
++    status: int
++    payload: str
++
++
+ class ClearHiCacheReqInput(BaseReq, kw_only=True):
+     pass
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -155,6 +155,8 @@
+     BatchTokenizedGenerateReqInput,
+     BeginWeightUpdateReqInput,
+     CheckWeightsReqInput,
++    FlushHbmReqInput,
++    FlushHbmReqOutput,
+     ClearHiCacheReqInput,
+     ClearHiCacheReqOutput,
+     CloseSessionReqInput,
+@@ -1975,6 +1977,7 @@
+                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
+                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
+                 (FlushCacheReqInput, self.flush_wrapper.handle),
++                (FlushHbmReqInput, self.flush_hbm_cache_wrapped),
+                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
+                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
+                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
+@@ -6017,6 +6020,11 @@
+             )
+         return self.external_corpus_manager.list(recv_req)
+ 
++    def flush_hbm_cache_wrapped(self, recv_req: FlushHbmReqInput):
++        from sglang.srt.managers.hbm_control import handle
++
++        return handle(self)
++
+     def clear_hicache_storage_wrapped(self, recv_req: ClearHiCacheReqInput):
+         if self.enable_hierarchical_cache or self.enable_lmcache:
+             self.tree_cache.clear_storage_backend()
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -23,6 +23,8 @@
+     ChecksumInfo,
+     CheckWeightsReqInput,
+     CheckWeightsReqOutput,
++    FlushHbmReqInput,
++    FlushHbmReqOutput,
+     ClearHiCacheReqInput,
+     ClearHiCacheReqOutput,
+     CloseSessionReqInput,
+@@ -135,6 +137,7 @@
+     ("add_external_corpus", AddExternalCorpusReqOutput),
+     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
+     ("list_external_corpora", ListExternalCorporaReqOutput),
++    ("flush_hbm_cache", FlushHbmReqOutput),
+     ("clear_hicache_storage", ClearHiCacheReqOutput),
+     ("attach_hicache_storage", AttachHiCacheStorageReqOutput),
+     ("detach_hicache_storage", DetachHiCacheStorageReqOutput),
+@@ -338,6 +341,11 @@
+             self.mm_processor.clear_preprocess_cache()
+         return result
+ 
++    async def flush_hbm_cache(self: TokenizerManager) -> FlushHbmReqOutput:
++        self.auto_create_handle_loop()
++        replies = await self.flush_hbm_cache_communicator(FlushHbmReqInput())
++        return replies[0]
++
+     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
+         """Clear the hierarchical cache storage."""
+         self.auto_create_handle_loop()
+diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -1434,6 +1434,8 @@
+ 
+     def _record_dropped_tokens(self, dropped_tokens: int, reason: str) -> None:
+         """Record logical KV tokens irreversibly dropped without a host backup."""
++        if hasattr(self, "_hbm_probe_dropped"):
++            self._hbm_probe_dropped += int(dropped_tokens)
+         if self.metrics_collector is None or dropped_tokens <= 0:
+             return
+         self.metrics_collector.increment_dropped_tokens(
+diff --git a/python/sglang/srt/utils/auth_levels.json b/python/sglang/srt/utils/auth_levels.json
+--- a/python/sglang/srt/utils/auth_levels.json
++++ b/python/sglang/srt/utils/auth_levels.json
+@@ -19,6 +19,7 @@
+   "/dumper/{method}": "admin_force",
+   "/encode": "normal",
+   "/end_weight_update": "admin_force",
++  "/flush_hbm_cache": "admin_force",
+   "/flush_cache": "admin_optional",
+   "/freeze_gc": "admin_optional",
+   "/generate": "normal",

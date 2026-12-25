@@ -102,7 +102,7 @@ python3 check_hicache_hits.py "$BASE" --evict
 
 ### 对比未命中、HBM 命中和 DRAM 命中
 
-`benchmark_prefix_cache.py` 独立生成 token 序列，只依赖 Python 3.9+ 和 aiohttp 3.9+。使用独占测试实例。**每组开始都会调用 /flush_cache 清空整个实例的 HBM 和 DRAM 前缀缓存**，因此必须显式传入 `--allow-flush`。DRAM 场景还需按 [扩展说明](hbm/README.md) 开启 ENABLE_HBM_FLUSH=1，并在客户端使用与服务相同的 SGLANG_ADMIN_API_KEY。仅对可信地址发送管理请求。
+`benchmark_prefix_cache.py` 独立生成 token 序列，只依赖 Python 3.9+ 和 aiohttp 3.9+。使用独占测试实例。**每组开始都会调用 /flush_cache 清空整个实例的 HBM 和 DRAM 前缀缓存**，因此必须显式传入 `--allow-flush`。DRAM 场景还需按 [扩展说明](hbm/README.md) 选择源码补丁或临时加载方式启用接口，并在客户端使用与服务相同的 SGLANG_ADMIN_API_KEY。仅对可信地址发送管理请求。
 
 ```bash
 # 在容器内执行，按实际监听地址调整 BASE
