@@ -19,7 +19,7 @@ def flush_hbm(http, base, key):
     deadline = time.monotonic() + 60
     while True:
         req = urllib.request.Request(url, method="POST",
-                                     headers={"Authorization": "Bearer " + key})
+                                     headers={"Authorization": "Bearer " + key} if key else {})
         try:
             with http.open(req, timeout=120) as response:
                 result = json.load(response)
@@ -38,8 +38,6 @@ def flush_hbm(http, base, key):
 def probe(base, evict=False, flush=False):
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     key = os.environ.get("SGLANG_ADMIN_API_KEY")
-    if flush and not key:
-        raise SystemExit("Set SGLANG_ADMIN_API_KEY in this terminal")
 
     def call(path, payload=None):
         req = urllib.request.Request(

@@ -67,14 +67,20 @@ class DeviceTest(unittest.TestCase):
 
 
 class ClientTest(unittest.TestCase):
+    def test_no_key(self):
+        self.check_probe("")
+
     def test_probe(self):
+        self.check_probe("test")
+
+    def check_probe(self, key):
         calls = []
         def serve(req, timeout):
             path = req.selector
             calls.append(path)
             if path == '/flush_hbm_cache':
                 self.assertEqual(req.get_method(), "POST")
-                self.assertEqual(req.get_header("Authorization"), "Bearer test")
+                self.assertEqual(req.get_header("Authorization"), "Bearer " + key if key else None)
                 if calls.count(path) == 1:
                     raise urllib.error.HTTPError(req.full_url,409,"busy",{},io.BytesIO(b'{"reason":"busy"}'))
                 return io.BytesIO(b'{"reason":"evicted"}')
@@ -94,7 +100,7 @@ class ClientTest(unittest.TestCase):
                         cached_tokens_details=dict(device=hit if n==2 else 0,host=hit if n==3 else 0))
             return io.BytesIO(json.dumps(dict(meta_info=meta)).encode())
 
-        with patch.dict(os.environ, SGLANG_ADMIN_API_KEY="test"), \
+        with patch.dict(os.environ, SGLANG_ADMIN_API_KEY=key), \
                 patch.object(probe.urllib.request,'build_opener',return_value=NS(open=serve)), \
                 patch.object(probe.time,"sleep"),contextlib.redirect_stdout(io.StringIO()) as output:
             probe.probe("http://localhost", flush=True)

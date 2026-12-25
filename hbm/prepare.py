@@ -52,7 +52,7 @@ EDITS = {
     "entrypoints/http_server.py": [
         ('@app.api_route("/flush_cache", methods=["GET", "POST"])', ROUTE)],
     "utils/auth_levels.json": [
-        ('  "/flush_cache": "admin_optional",', '  "/flush_hbm_cache": "admin_force",\n')],
+        ('  "/flush_cache": "admin_optional",', '  "/flush_hbm_cache": "admin_optional",\n')],
     "mem_cache/unified_radix_cache.py": [
         ("        if self.metrics_collector is None or dropped_tokens <= 0:",
          '        if hasattr(self, "_hbm_probe_dropped"):\n'
@@ -72,8 +72,8 @@ def build(package, parent=None, *, check_only=False):
                 raise ValueError(f"Expected SGLang v1.0.0 source: {path}: {anchor!r}")
             text = text.replace(anchor, insertion + anchor)
         if path.endswith(".json"):
-            if json.loads(text)["/flush_hbm_cache"] != "admin_force":
-                raise ValueError("Missing admin authentication")
+            if json.loads(text)["/flush_hbm_cache"] != "admin_optional":
+                raise ValueError("Unexpected HBM route policy")
         else:
             compile(text, path, "exec")
         output[path] = text

@@ -39,7 +39,8 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
                                       max_total_num_tokens=589824, max_running_requests=8))
 
     async def flush(self, req):
-        if req.headers.get("Authorization") != "Bearer testing":
+        key = os.getenv("SGLANG_ADMIN_API_KEY")
+        if req.headers.get("Authorization") != ("Bearer " + key if key else None):
             raise web.HTTPForbidden()
         self.device.clear()
         if req.path == "/flush_cache":
@@ -76,7 +77,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         await response.write(b"data: [DONE]\n\n")
         return response
 
-    @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="testing")
+    @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="")
     async def test_matrix(self):
         with contextlib.redirect_stdout(io.StringIO()):
             rows = await run(options(self.args))

@@ -48,13 +48,42 @@ from sglang.srt.managers import hbm_control
 from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
 if Path(hbm_control.__file__).resolve() != Path(sys.argv[1]).resolve():
     raise SystemExit("Imported a different SGLang installation")
-if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_FORCE:
-    raise SystemExit("Missing admin authentication")
-print("Verified /flush_hbm_cache and ADMIN_FORCE")
+if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_OPTIONAL:
+    raise SystemExit("Unexpected HBM route policy")
+print("Verified /flush_hbm_cache and ADMIN_OPTIONAL")
 PY
 }
 
-if git apply --check "$patch" 2>/dev/null; then
+# Match the old patch in full before changing only the new endpoint's policy.
+legacy_patch() {
+    sed '/^+  "\/flush_hbm_cache":/s/admin_optional/admin_force/' "$patch"
+}
+set_hbm_policy() {
+    "$python" - "$srt/utils/auth_levels.json" "$1" "$2" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+old, new = [f'"/flush_hbm_cache": "{v}"'.encode() for v in sys.argv[2:]]
+data = p.read_bytes()
+if data.count(old) != 1:
+    raise SystemExit("Unexpected HBM route policy")
+p.write_bytes(data.replace(old, new))
+PY
+}
+if [[ -f "$module" ]] && legacy_patch | git apply -R --check - 2>/dev/null; then
+    echo "Previous HBM patch detected. Run apply to upgrade."
+    [[ "$action" != check ]] || exit 0
+    if [[ "$action" == revert ]]; then
+        legacy_patch | git apply -R -
+        echo "Reverted previous patch."
+        exit 0
+    fi
+    set_hbm_policy admin_force admin_optional
+    if ! verify_install; then
+        set_hbm_policy admin_optional admin_force
+        exit 1
+    fi
+elif git apply --check "$patch" 2>/dev/null; then
     echo "Not patched. Patch is applicable."
     [[ "$action" == apply ]] || exit 0
     git apply "$patch"
@@ -85,4 +114,4 @@ else
     git apply --check "$patch" || true
     exit 1
 fi
-echo "Start with SGLANG_ADMIN_API_KEY set and ENABLE_HBM_FLUSH=0."
+echo "Next: bash start_glm53_hicache.sh --background"

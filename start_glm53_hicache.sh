@@ -10,12 +10,12 @@ if [[ $# -gt 1 || ${1:-} == --* ]]; then
     echo "Usage: bash $0 [--background] [/path/to/GLM-5.3-Flash]" >&2
     exit 1
 fi
-MODEL_PATH="${1:-${MODEL_PATH:-/mnt/models/GLM-5.3-Flash}}"
+MODEL_PATH="${1:-${MODEL_PATH:-/home/models/GLM-5.3-Flash}}"
 LOG_PATH="${LOG_PATH:-$PWD/logs}"
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-PORT="${PORT:-30000}"
-MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-294912}"
+PORT="${PORT:-10010}"
+MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-8}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-589824}"
 if [[ ! $MAX_RUNNING_REQUESTS =~ ^[1-9][0-9]*$ || ! $MAX_TOTAL_TOKENS =~ ^[1-9][0-9]*$ ]]; then
     echo "MAX_RUNNING_REQUESTS and MAX_TOTAL_TOKENS must be positive integers" >&2
     exit 1
@@ -104,9 +104,8 @@ else:
     print('WARNING: cgroup limit unavailable')
 PY
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ ${ENABLE_HBM_FLUSH:-0} == 1 ]]; then
-    : "${SGLANG_ADMIN_API_KEY:?Set a private SGLANG_ADMIN_API_KEY for the HBM endpoint}"
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     overlay="$(python3 "$SCRIPT_DIR/hbm/prepare.py")"
     export PYTHONPATH="$overlay${PYTHONPATH:+:$PYTHONPATH}"
     python3 - "$overlay" <<'PY'
@@ -116,8 +115,8 @@ import sglang.srt.managers.hbm_control as hbm
 from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
 if Path(hbm.__file__).resolve().parents[3] != Path(sys.argv[1]).resolve():
     sys.exit("Unexpected SGLang overlay path")
-if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_FORCE:
-    sys.exit("HBM admin authentication missing")
+if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_OPTIONAL:
+    sys.exit("Unexpected HBM route policy")
 print("HBM overlay:", sys.argv[1])
 PY
 fi

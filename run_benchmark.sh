@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+PORT="${PORT:-10010}"
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ && "$PORT" -le 65535 ]] || { echo "Invalid PORT" >&2; exit 2; }
+host="${HOST:-127.0.0.1}"
+[[ "$host" != 0.0.0.0 ]] || host=127.0.0.1
+base="http://$host:$PORT"
+case "${1:-}" in
+    --allow-flush|--check|--status) action="$1"; shift ;;
+    *) echo "Usage: bash run_benchmark.sh --status | --check | --allow-flush [benchmark options]" >&2
+       echo "Only --status leaves the caches alone. --check evicts HBM. --allow-flush resets both tiers." >&2
+       exit 2 ;;
+esac
+if [[ "$action" != --allow-flush && $# != 0 ]]; then exit 2; fi
+for arg in "$@"; do
+    case "${arg%%=*}" in --b|--ba|--bas|--base|--base-|--base-u|--base-ur|--base-url)
+        echo "Use HOST and PORT instead of --base-url" >&2; exit 2 ;;
+    esac
+done
+if ! curl --noproxy '*' -fsS --max-time 60 -o /dev/null -w 'health HTTP %{http_code}\n' "$base/health"; then
+    echo "Check $base and the latest startup log in ${LOG_PATH:-logs}/" >&2
+    exit 1
+fi
+curl --noproxy '*' -fsS "$base/server_info" | python3 -c '
+import json,sys
+info = json.load(sys.stdin)
+for k in ("served_model_name","tp_size","enable_hierarchical_cache","hicache_size",
+          "hicache_write_policy","hicache_io_backend","hicache_mem_layout","max_running_requests",
+          "max_total_num_tokens","page_size","mamba_radix_cache_strategy","mamba_track_interval"):
+    print(k,info.get(k))
+'
+if [[ "$action" == --status ]]; then
+    shopt -s nullglob
+    latest=""
+    for log in "${LOG_PATH:-logs}"/glm53_hicache_*.log; do
+        if [[ -z "$latest" || "$log" -nt "$latest" ]]; then latest="$log"; fi
+    done
+    if [[ -n "$latest" ]]; then
+        echo "Latest log: $latest"
+        awk '/SERVER_PID=/ || (/TP0 PID/ && /Mamba Cache is allocated|KV Cache is allocated|hierarchical KV host pool|host memory for DSA indexer|host memory for hierarchical Mamba cache/)' "$latest"
+    fi
+    exit 0
+fi
+if [[ "$action" == --check ]]; then
+    exec python3 check_hicache_hits.py "$base" --flush-hbm
+fi
+python3 -c 'import aiohttp' || { echo "Install aiohttp: python3 -m pip install aiohttp" >&2; exit 1; }
+exec python3 benchmark_prefix_cache.py --allow-flush --num-prompts 104 "$@" --base-url "$base"

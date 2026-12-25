@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (( $# == 0 )); then
+    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+    case "$repo" in
+        /home/*|/mnt/*|/tmp/*) ;;
+        *) echo "Place the deployment repo under /home or /mnt first." >&2; exit 1 ;;
+    esac
+    bash "$0" lmsysorg/sglang:v1.0.0 sglang-h20
+    exec docker exec -it -w "$repo" sglang-h20 bash
+fi
 if [[ $# -ne 2 || -z ${1:-} || -z ${2:-} ]]; then
-    echo "Usage: bash $0 <image_name> <container_name>" >&2
+    echo "Usage: bash $0 [<image_name> <container_name>]" >&2
     exit 1
 fi
 

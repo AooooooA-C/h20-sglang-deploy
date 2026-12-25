@@ -228,7 +228,7 @@ diff --git a/python/sglang/srt/utils/auth_levels.json b/python/sglang/srt/utils/
    "/dumper/{method}": "admin_force",
    "/encode": "normal",
    "/end_weight_update": "admin_force",
-+  "/flush_hbm_cache": "admin_force",
++  "/flush_hbm_cache": "admin_optional",
    "/flush_cache": "admin_optional",
    "/freeze_gc": "admin_optional",
    "/generate": "normal",
