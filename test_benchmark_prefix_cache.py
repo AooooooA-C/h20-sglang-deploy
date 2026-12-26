@@ -37,7 +37,8 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
                      "--num-prompts", "8", "--allow-flush", "--warmup-batches", "0"]
 
     async def info(self, req):
-        return web.json_response(dict(enable_hierarchical_cache=True, max_req_input_len=69632,
+        mp = getattr(self, "mp", False)
+        return web.json_response(dict(enable_hierarchical_cache=not mp, enable_lmcache=mp, max_req_input_len=69632,
                                       page_size=getattr(self, "page_size", 256),
                                       max_total_num_tokens=589824, max_running_requests=8))
 
@@ -51,6 +52,8 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.device.clear()
         if req.path == "/flush_cache":
             self.resets += 1
+            if getattr(self, "mp", False):
+                return web.Response(text="Cache flushed.\n")
             self.host.clear()
             self.branches.clear()
             return web.Response(text="Cache flushed.\n")
@@ -81,6 +84,10 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         k = len(prefix)
         device = k if key in self.device else int(self.mixed and k > 0)
         meta.update(cached_tokens=k, cached_tokens_details=dict(device=device, host=k-device))
+        if getattr(self, "timed", False):
+            meta.update(first_token_latency=.125, prefill_latency=.1, queue_time=0.)
+        if getattr(self, "mp", False):
+            meta["cached_tokens_details"] = dict(device=device, host=0, storage=k-device, storage_backend="LMCache")
         if k:
             # A reused suffix would hit more than the intended prefix.
             branch = (key, ids[k])
@@ -123,6 +130,42 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((folder/"summary.json").exists())
 
     @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="testing")
+    async def test_timing(self):
+        self.timed = True
+        args = self.args + ["--server-timing", "--input-len", "4096", "--concurrency", "8"]
+        rows = await run(options(args))
+        self.assertEqual(len(rows), 3)
+        for r in rows:
+            self.assertEqual(r["client_ttft_mean_ms"], r["ttft_mean_ms"])
+            self.assertEqual(r["server_ttft_p95_ms"], 125.)
+            self.assertEqual(r["prefill_latency_mean_ms"], 100.)
+            self.assertEqual(r["queue_time_count"], 8)
+            self.assertEqual(r["queue_time_mean_ms"], 0.)
+            self.assertAlmostEqual(r["total_tok_s"], 4097*r["req_s"])
+        raw = json.loads(next(self.out.glob("*/requests.jsonl")).read_text().splitlines()[0])
+        self.assertEqual(raw["server_ttft_ms"], 125.)
+
+    async def test_missing_timing(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            rows = await run(options(self.args + ["--server-timing", "--input-len", "4096",
+                                                 "--concurrency", "1", "--cache-source", "cold"]))
+        self.assertIn("WARNING: server_ttft", output.getvalue())
+        self.assertIsNone(rows[0]["server_ttft_mean_ms"])
+        self.assertEqual(rows[0]["queue_time_count"], 0)
+
+    async def test_lmcache_persistent_daemon(self):
+        self.mp = self.missing_patch = True
+        args = self.args + ["--input-len", "4096"]
+        with self.assertRaisesRegex(ValueError, "lmcache-dram-only"):
+            await run(options(args))
+        self.assertEqual(self.resets, 0)
+        for _ in range(2):
+            rows = await run(options(args + ["--lmcache-dram-only"]))
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(rows[-1]["backend"], "lmcache")
+            self.assertGreater(rows[-1]["dram_ratio"], .85)
+        self.assertEqual(self.evictions, 0)
+
     async def test_partial_and_warmup(self):
         rows = await run(options(self.args + ["--input-len", "4096", "--concurrency", "8",
                                             "--num-prompts", "9", "--cache-source", "hbm",

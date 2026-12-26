@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 停服后安装、检查或回退 HiCache 专用的 HBM 驱逐接口。
 # Run inside the SGLang v1.0.0 container with the server stopped.
 set -euo pipefail
 usage() { echo "Usage: bash patch_hbm.sh [apply|check|revert]  (default: apply)"; }

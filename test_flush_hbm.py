@@ -73,11 +73,17 @@ class ClientTest(unittest.TestCase):
     def test_probe(self):
         self.check_probe("test")
 
-    def check_probe(self, key):
+    def test_lmcache_probe(self):
+        self.check_probe("", mp=True)
+
+    def check_probe(self, key, mp=False):
         calls = []
         def serve(req, timeout):
             path = req.selector
             calls.append(path)
+            if mp and path == '/flush_cache?timeout=60':
+                self.assertEqual(req.get_method(), "POST")
+                return io.BytesIO(b"Cache flushed.\n")
             if path == '/flush_hbm_cache':
                 self.assertEqual(req.get_method(), "POST")
                 self.assertEqual(req.get_header("Authorization"), "Bearer " + key if key else None)
@@ -86,6 +92,8 @@ class ClientTest(unittest.TestCase):
                 return io.BytesIO(b'{"reason":"evicted"}')
             self.assertIsNone(req.get_header("Authorization"))
             if path == '/server_info':
+                if mp:
+                    return io.BytesIO(b'{"enable_lmcache":true,"max_total_num_tokens":589824}')
                 return io.BytesIO(b'{"enable_hierarchical_cache":true,"max_total_num_tokens":294912,"max_req_input_len":69627}')
             self.assertEqual(path,'/generate')
             tokens = json.loads(req.data)["input_ids"]
@@ -98,6 +106,8 @@ class ClientTest(unittest.TestCase):
             hit = len(self.prefix) if n>1 else 0
             meta = dict(prompt_tokens=len(tokens), completion_tokens=1, cached_tokens=hit,
                         cached_tokens_details=dict(device=hit if n==2 else 0,host=hit if n==3 else 0))
+            if mp and n == 3:
+                meta["cached_tokens_details"] = dict(device=0,host=0,storage=hit)
             return io.BytesIO(json.dumps(dict(meta_info=meta)).encode())
 
         with patch.dict(os.environ, SGLANG_ADMIN_API_KEY=key), \
@@ -106,7 +116,8 @@ class ClientTest(unittest.TestCase):
             probe.probe("http://localhost", flush=True)
             self.assertIn("PASS:",output.getvalue())
             self.assertEqual(calls.count("/generate"),3)
-            self.assertEqual(calls.count("/flush_hbm_cache"),2)
+            self.assertEqual(calls.count("/flush_hbm_cache"),0 if mp else 2)
+            self.assertEqual(calls.count("/flush_cache?timeout=60"),int(mp))
 
 
 if __name__=="__main__":

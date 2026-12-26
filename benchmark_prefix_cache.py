@@ -1,4 +1,5 @@
-"""Paired SGLang HiCache benchmark. Use only on an isolated test instance."""
+"""Paired SGLang HiCache / DRAM-only LMCache benchmark on an isolated instance."""
+import secrets
 import argparse
 import asyncio
 import csv
@@ -16,6 +17,9 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+SERVER_TIMES = {"server_ttft": "first_token_latency",
+                "prefill_latency": "prefill_latency", "queue_time": "queue_time"}
+
 
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
@@ -32,6 +36,9 @@ def options(argv=None):
     count.add_argument("--num-prompts", type=int, help="Fixed measured requests per case instead of --repeat")
     p.add_argument("--warmup-batches", type=int, default=1)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--server-timing", action="store_true", help="Also record SGLang timing metadata")
+    p.add_argument("--lmcache-dram-only", action="store_true",
+                   help="Confirm the LMCache daemon has only local DRAM storage")
     p.add_argument("--output-dir", type=Path, default=Path("results"))
     p.add_argument("--allow-flush", action="store_true", help="Allow instance-wide cache resets")
     a = p.parse_args(argv)
@@ -135,7 +142,13 @@ def check_count(m, n):
         raise ValueError("Server aborted request")
 
 
-async def request(session, body, n, stream):
+def milliseconds(value):
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return value * 1000
+    return None
+
+
+async def request(session, body, n, stream, server_timing=False):
     start = time.perf_counter()
     async with session.post("/generate", data=body, headers={"Content-Type": "application/json"},
                             allow_redirects=False) as resp:
@@ -145,6 +158,7 @@ async def request(session, body, n, stream):
             check_count((await resp.json())["meta_info"], n)
             return
         first = meta = None
+        timing = {}
         async for line in resp.content:
             received = time.perf_counter()
             if not line.startswith(b"data:"):
@@ -156,6 +170,11 @@ async def request(session, body, n, stream):
             if "error" in event:
                 raise RuntimeError(str(event["error"])[:300])
             m = event.get("meta_info", {})
+            if server_timing:
+                for name, field in SERVER_TIMES.items():
+                    value = milliseconds(m.get(field))
+                    if value is not None:
+                        timing[name + "_ms"] = value
             if m.get("completion_tokens", 0) > 0:
                 if first is None:
                     first = received
@@ -168,7 +187,11 @@ async def request(session, body, n, stream):
         d = meta.get("cached_tokens_details") or {}
         if meta["cached_tokens"] and not {"device", "host"} <= d.keys():
             raise RuntimeError("Missing device/host counts. Cannot verify the cache source.")
-        return dict(ttft_ms=(first-start)*1000, cached=meta["cached_tokens"],
+        if server_timing:
+            timing["client_ttft_ms"] = (first-start)*1000
+            for name in SERVER_TIMES:
+                timing.setdefault(name + "_ms", None)
+        return dict(ttft_ms=(first-start)*1000, cached=meta["cached_tokens"], **timing,
                     hbm=d.get("device", 0), dram=d.get("host", 0), storage=d.get("storage", 0))
 
 
@@ -209,6 +232,23 @@ def percentile(values, p):
     return values[lo] + (values[math.ceil(x)]-values[lo]) * (x-lo)
 
 
+def add_timing_summary(result, rows):
+    result["total_tok_s"] = result["input_tok_s"] + result["output_tok_s"]
+    for name in ("client_ttft", *SERVER_TIMES):
+        values = sorted(v for row in rows if (v := row[name + "_ms"]) is not None)
+        result[name + "_count"] = len(values)
+        if len(values) != len(rows):
+            print(f"WARNING: {name} available for {len(values)}/{len(rows)} requests. "
+                  "Check --enable-metrics and /generate meta_info.", flush=True)
+        result[name + "_mean_ms"] = statistics.mean(values) if values else None
+        result[name + "_std_ms"] = statistics.pstdev(values) if values else None
+        for p in (50, 90, 95, 99):
+            result[f"{name}_p{p}_ms"] = percentile(values, p/100) if values else None
+    print("  Mean (ms):", " ".join(
+        f"{key[:-8]}={value:.3f}" if value is not None else f"{key[:-8]}=N/A"
+        for key, value in result.items() if key.endswith("_mean_ms") and key != "ttft_mean_ms"))
+
+
 def summarize(spec, rows, elapsed):
     n, c, source, r, plan = spec
     lengths = [k for k, _ in plan]
@@ -238,17 +278,23 @@ async def measure(session, a, spec, raw, prefixes):
         bodies = []
         for j, group in enumerate(groups, i):
             serial = 2*(j+a.warmup_batches*c) + int(source == "dram")
-            suffix = tokens(f"{a.seed}/{n}/{source}/{j}", n-group[0], serial)
+            seed = f"{a.seed}/{c}" if a.lmcache_dram_only else a.seed
+            suffix = tokens(f"{seed}/{n}/{source}/{j}", n-group[0], serial)
             bodies.append(payload(prefixes.get(group, []) + suffix, True))
         if source == "dram":
             evict_start = time.perf_counter()
-            await reset(session, True)
+            await reset(session, not a.lmcache_dram_only)
             evict_s += time.perf_counter() - evict_start
         start = time.perf_counter()
-        batch = await asyncio.gather(*(request(session, b, n, True) for b in bodies))
+        batch = await asyncio.gather(*(request(session, b, n, True, a.server_timing) for b in bodies))
         seconds = time.perf_counter()-start
         bad = []
         for j, ((k, slot), row) in enumerate(zip(groups, batch), i):
+            if a.lmcache_dram_only:
+                # MP loads are attributed to storage by SGLang. Preserve raw counters.
+                row.update(raw_host=row["dram"], raw_storage=row["storage"])
+                if row["storage"] and not row["dram"]:
+                    row["dram"], row["storage"] = row["storage"], 0
             expected = (k if source == "hbm" else 0, k if source == "dram" else 0, 0)
             actual = (row["hbm"], row["dram"], row["storage"])
             row.update(miss=n-row["cached"], valid=actual == expected and row["cached"] == k)
@@ -267,6 +313,8 @@ async def measure(session, a, spec, raw, prefixes):
             if len(rows) % (10*c) == 0:
                 print(f"  {len(rows)}/{count}", flush=True)
     result = summarize(spec, rows, elapsed)
+    if a.server_timing:
+        add_timing_summary(result, rows)
     result["evict_s"] = evict_s
     return result
 
@@ -278,8 +326,18 @@ async def run(a):
         async with session.get("/server_info", allow_redirects=False) as resp:
             resp.raise_for_status()
             info = await resp.json()
-        if not info.get("enable_hierarchical_cache"):
-            raise ValueError("HiCache required")
+        lmcache = bool(info.get("enable_lmcache"))
+        if lmcache == bool(info.get("enable_hierarchical_cache")):
+            raise ValueError("Enable exactly one of HiCache and LMCache")
+        if lmcache != a.lmcache_dram_only:
+            raise ValueError("Use --lmcache-dram-only only for LMCache with local DRAM and no other storage")
+        if lmcache:
+            # The MP daemon survives /flush_cache. Isolate repeated benchmark runs.
+            a.seed = f"{a.seed}/{secrets.token_hex(16)}"
+        a.backend = "lmcache" if lmcache else "hicache"
+        print("Cache backend:", a.backend)
+        if a.server_timing and info.get("enable_metrics") is False:
+            raise ValueError("Restart SGLang with --enable-metrics to collect server timing")
         page = int(info.get("page_size") or 0)
         if a.align is None:
             a.align = page
@@ -295,7 +353,7 @@ async def run(a):
                 raise ValueError(f"Prefix groups exceed GPU capacity for {n} x {c}")
         # Use the first case's reset to verify access before writing any results.
         await reset(session, False)
-        if any(spec[2] == "dram" for spec in plan):
+        if not lmcache and any(spec[2] == "dram" for spec in plan):
             await reset(session, True, expect_empty=True)
         out = a.output_dir / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         out.mkdir(parents=True)
@@ -325,7 +383,7 @@ async def run(a):
                         await prime(session, prefixes, c)
                         prime_s = time.perf_counter() - prime_start
                 result = await measure(session, a, spec, raw, prefixes)
-                result.update(primed_groups=0 if reuse else len(prefixes), reused_hbm_plan=reuse,
+                result.update(backend=a.backend, primed_groups=0 if reuse else len(prefixes), reused_hbm_plan=reuse,
                               prime_s=prime_s)
                 previous = (n, c, source, r)
                 if not results:

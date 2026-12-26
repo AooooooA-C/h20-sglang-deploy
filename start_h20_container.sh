@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 在宿主机创建并进入可使用 8 张 H20 的 SGLang 容器。
 set -euo pipefail
 
 if (( $# == 0 )); then

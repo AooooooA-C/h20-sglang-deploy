@@ -1,6 +1,6 @@
 # 单机 8 × H20-3e 部署 GLM-5.3-Flash
 
-SGLang v1.0.0 + HiCache，每卡主机缓存预算 128 GB。服务默认允许同时运行 **8 条请求**，启动一次即可对比并发 1 和 8。
+SGLang v1.0.0，默认允许同时运行 **8 条请求**。HiCache 每卡主机缓存预算 128 GB。对比 **LMCache** 时复用第 1 步的容器，直接跳到 [LMCache 启动与验证](#lmcache-启动与验证)，无需 HiCache 补丁。
 
 准备好带 Docker 和 NVIDIA Container Toolkit 的 Linux 独占测试机，将本仓库放在 `/home` 或 `/mnt` 下，可信模型权重放在 `/home/models/GLM-5.3-Flash`。在宿主机进入仓库根目录。已有容器可直接在容器内从第 2 步开始。
 
@@ -16,7 +16,7 @@ bash start_h20_container.sh
 
 ## 2. 打补丁
 
-先停止旧服务。看到 `Verified /flush_hbm_cache` 即可继续。已安装旧版补丁时，此命令会自动升级，重启服务后生效。
+先停止旧服务。下面的脚本为 HiCache 安装或升级仅驱逐 HBM 的接口。看到 `Verified /flush_hbm_cache` 即可继续，重启服务后生效。
 
 ```bash
 bash patch_hbm.sh
@@ -37,6 +37,14 @@ bash start_glm53_hicache.sh --background
 ## 4. 测性能
 
 **仅在独占实例运行。压测会清空整个实例的缓存。请勿与业务流量共用服务。**
+
+HiCache 选以下一条命令即可。推荐使用新版，同时采集客户端 TTFT、服务端 TTFT、Prefill 耗时和排队时间，保留原有吞吐与命中率指标。想先验证 4K 并发 1 的三种场景，可在 `--allow-flush` 后加 `--quick`。
+
+```bash
+bash run_benchmark_timing.sh --allow-flush
+```
+
+如需沿用原版，只统计客户端 TTFT、吞吐与命中率，使用下面的命令。
 
 ```bash
 bash run_benchmark.sh --allow-flush
@@ -86,6 +94,50 @@ bash run_benchmark.sh --allow-flush
 短请求返回 `cached_tokens: 0` 和 `cached_tokens_details: null` 属于正常情况。没有命中时 SGLang 不提供分层计数，无法据此判断 HiCache 是否启用。用 `--check` 验证长前缀。首次请求的延迟不作为稳态压测结果。验证期间保持服务运行，Ctrl+C 会停止前台服务。
 
 </details>
+
+## LMCache 启动与验证
+
+在同一个容器内依次测试两种后端。先停止原服务，确认 8 张卡和服务端口已释放。已有 HiCache 补丁可以保留。以下是 GLM-5.3-Flash 原始基线的对照配置，待 H20 实机验证。
+
+首次安装依赖并检查版本、GPU、连接器导入及命令行参数。看到 `Verified imports and CLI flags` 后再启动。
+
+```bash
+# 创建独立环境并安装 LMCache，每个新容器首次运行一次。
+bash setup_lmcache.sh
+# 启动 LMCache 和 SGLang 两个进程，记录日志和 PID。
+bash start_glm53_lmcache.sh --background
+```
+
+启动脚本先运行 LMCache MP，等待本机 5556 端口监听，再启动 SGLang。LMCache 管理端口为本机 18080，推理地址默认 `http://127.0.0.1:10010`。可通过 `LMCACHE_PORT`、`LMCACHE_HTTP_PORT`、`HOST`、`PORT` 调整。脚本会打印日志路径，日志和自动生成的 YAML 放在 `logs/`。等 SGLang 就绪后，在独占实例上执行：
+
+```bash
+# 只读检查服务状态、后端和并发上限。
+bash run_benchmark.sh --status
+# 验证冷请求、HBM 复用及清空本地缓存后的 LMCache 回读。
+bash run_benchmark.sh --check
+# 试跑 4K、并发 1，检查四项计时和三种命中情况。
+bash run_benchmark_timing.sh --allow-flush --quick --lmcache-dram-only
+```
+
+确认 `enable_lmcache True`、`enable_hierarchical_cache False`，探针显示 `PASS: 4096 prefix tokens loaded from LMCache`，快速测试完成 3/3 后再跑完整 18 组：
+
+```bash
+# 完整采集客户端和服务端指标。沿用原版时改用 run_benchmark.sh。
+bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only
+```
+
+停止时使用启动时打印的 `kill -TERM` 命令，目标为 **LAUNCHER_PID**。启动脚本会依次停止 SGLang 和本次启动的 LMCache，释放内存。前台启动可去掉 `--background`，按 Ctrl+C 退出。
+
+| 对照项 | HiCache 原始基线 | LMCache |
+|---|---|---|
+| 相同参数 | TP8、TileLang、上下文 69632、总 token 589824、并发上限 8、分块预填充 4096、静态显存比例 0.80、关闭两种 CUDA Graph | 同左 |
+| 后端 | `--enable-hierarchical-cache` | `--enable-lmcache --lmcache-config-file`，独立 MP 进程 |
+| 主机缓存 | 每个 TP rank 128 GB | 全机共享 1024 GB，`--l1-size-gb 953.67431640625` 按 GiB 换算，按需分配，LRU，chunk 256。两者预算相同，实际驻留和可缓存 token 数可能不同 |
+| DRAM 测试前 | 补丁 `/flush_hbm_cache` | 原生 `/flush_cache` 重置 SGLang 本地缓存，独立 MP 进程保留数据。每次压测随机隔离前缀，防止上一次的缓存影响冷请求 |
+
+**仅限纯主机内存配置使用 `--lmcache-dram-only`**。SGLang 可能将独立进程回读计入 `storage`。此参数确认没有磁盘、远端等其他存储，允许将回读归入 `dram_ratio`。原始计数保存在 `requests.jsonl` 的 `raw_host` 和 `raw_storage`，汇总表用 `backend` 区分后端。命中来源或数量不符合预期时停止测试。探针显示原始计数。
+
+依赖采用 [SGLang v1.0.0 的 MP 接口](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/mem_cache/storage/lmcache/README.md) 和 [LMCache v0.5.9 适配器](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/sglang/unified_kv_adapter.py)。安装脚本使用独立环境 `/opt/sglang100-lmcache059`，保留镜像的 PyTorch、SGLang 和 Transformers 版本。Torch 2.14.0 + CUDA 13.0 优先使用预编译包，其他组合使用镜像内的 nvcc 和 Git 从指定标签编译。预编译包加载失败可运行 `BUILD_FROM_SOURCE=1 bash setup_lmcache.sh`。仅查看启动参数可运行 `bash start_glm53_lmcache.sh --dry-run`。
 
 ## 高吞吐方案对照
 
@@ -162,6 +214,17 @@ bash run_benchmark.sh --allow-flush
 指定 `--num-prompts` 时允许最后一批不足并发上限，记录在 `last_batch`。此时按页取整后不一定正好 90%，例如 4K、104 条为 90.024%。指定 `--hit-ratio` 时 0 生成 Cold 组，正比例用于选中的 HBM 和 DRAM 阶段。
 
 ### 如何读结果
+
+新版 `run_benchmark_timing.sh` 在同一批请求上增加下列指标，沿用原版的缓存控制和逐请求校验。统计公式参考 [SGLang v1.0.0 serving benchmark](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/benchmark/serving.py)，由本仓库的 Python + aiohttp 脚本执行。分批计时排除了驱逐和预埋，不能直接与官方连续发压的整轮吞吐比较。
+
+| requests.jsonl 字段 | 来源及含义 |
+|---|---|
+| `client_ttft_ms` | 等同原有 `ttft_ms`，客户端发起请求到首个输出 token |
+| `server_ttft_ms` | SGLang `meta_info.first_token_latency`，服务端接收请求到首 token |
+| `prefill_latency_ms` | `meta_info.prefill_latency`，进入前向计算到 Prefill 完成的时间，不能单独代表缓存回读耗时 |
+| `queue_time_ms` | `meta_info.queue_time`，服务端记录的排队时间 |
+
+服务端字段从秒换算为毫秒。汇总表按正式请求给出有效样本数、均值、总体标准差和 P50/P90/P95/P99，例如 `server_ttft_count`、`server_ttft_mean_ms`、`server_ttft_p95_ms`。先核对各项 `*_count` 与 `requests` 是否一致。缺失值记为 null，统计时跳过，全缺失时 CSV 留空并告警。若无服务端数据，检查启动参数 `--enable-metrics` 及 [SGLang 计时字段](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/observability/req_time_stats.py)。新增 `total_tok_s` 为每秒输入与输出 token 数之和。
 
 每次运行写入独立的 `results/时间戳/`。config.json 记录配置，requests.jsonl 包含逐请求计数和 TTFT，summary.csv 与 summary.json 每完成一组就更新。比例列取值为 0 到 1。
 

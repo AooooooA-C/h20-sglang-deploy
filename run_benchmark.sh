@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 查看服务状态、检查缓存命中，或按指定并发和输入长度测试客户端延迟与吞吐。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 PORT="${PORT:-10010}"
@@ -9,7 +10,7 @@ base="http://$host:$PORT"
 case "${1:-}" in
     --allow-flush|--check|--status) action="$1"; shift ;;
     *) echo "Usage: bash run_benchmark.sh --status | --check | --allow-flush [--quick] [--repeat N | --num-prompts N] [benchmark options]" >&2
-       echo "Only --status leaves the caches alone. --check evicts HBM. --allow-flush resets both tiers." >&2
+       echo "Only --status leaves caches alone. For DRAM-only LMCache add --lmcache-dram-only after --quick or --allow-flush." >&2
        exit 2 ;;
 esac
 if [[ "$action" != --allow-flush && $# != 0 ]]; then exit 2; fi
@@ -33,7 +34,7 @@ fi
 curl --noproxy '*' -fsS "$base/server_info" | python3 -c '
 import json,sys
 info = json.load(sys.stdin)
-for k in ("served_model_name","tp_size","enable_hierarchical_cache","hicache_size",
+for k in ("served_model_name","tp_size","enable_lmcache","enable_hierarchical_cache","hicache_size",
           "hicache_write_policy","hicache_io_backend","hicache_mem_layout","max_running_requests",
           "max_total_num_tokens","page_size","mamba_radix_cache_strategy","mamba_track_interval"):
     print(k,info.get(k))
@@ -41,7 +42,7 @@ for k in ("served_model_name","tp_size","enable_hierarchical_cache","hicache_siz
 if [[ "$action" == --status ]]; then
     shopt -s nullglob
     latest=""
-    for log in "${LOG_PATH:-logs}"/glm53_hicache_*.log; do
+    for log in "${LOG_PATH:-logs}"/glm53_{hicache,lmcache}_*.log; do
         if [[ -z "$latest" || "$log" -nt "$latest" ]]; then latest="$log"; fi
     done
     if [[ -n "$latest" ]]; then

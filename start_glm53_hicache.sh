@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 在单机 8 卡上启动 GLM-5.3-Flash 的 HiCache 基线服务，按次保存日志。
 set -euo pipefail
 
 background=0

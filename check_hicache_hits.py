@@ -14,14 +14,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def flush_hbm(http, base, key):
-    url = base.rstrip("/") + "/flush_hbm_cache"
+def flush_hbm(http, base, key, lmcache=False):
+    url = base.rstrip("/") + ("/flush_cache?timeout=60" if lmcache else "/flush_hbm_cache")
     deadline = time.monotonic() + 60
     while True:
         req = urllib.request.Request(url, method="POST",
                                      headers={"Authorization": "Bearer " + key} if key else {})
         try:
             with http.open(req, timeout=120) as response:
+                if lmcache:
+                    if not response.read().startswith(b"Cache flushed."):
+                        raise SystemExit("Unexpected /flush_cache response")
+                    return "SGLang cache reset, checking LMCache"
                 result = json.load(response)
             if result.get("reason") not in {"evicted", "empty"}:
                 raise SystemExit("Unexpected HBM flush response")
@@ -74,15 +78,18 @@ def probe(base, evict=False, flush=False):
         return [rng.randrange(1000, 30000) for _ in range(n)]
 
     info = call("/server_info")
-    if not info.get("enable_hierarchical_cache"):
-        raise SystemExit("HiCache is disabled")
+    lmcache = bool(info.get("enable_lmcache"))
+    if lmcache == bool(info.get("enable_hierarchical_cache")):
+        raise SystemExit("Enable exactly one of HiCache and LMCache")
     cap = int(info["max_total_num_tokens"])
     print("GPU token capacity:", cap)
     prefix = tokens(4096)
     target = prefix + [30101] + tokens(255)
     alternate = [30100] + tokens(255)
-    send(prefix, "1 cold")
-    send(prefix + alternate, "2 immediate reuse")
+    if send(prefix, "1 cold") != (0, 0, 0):
+        raise SystemExit("Expected a cold prefix")
+    if send(prefix + alternate, "2 immediate reuse") != (len(prefix), 0, 0):
+        raise SystemExit("Pure HBM hit not confirmed")
     if evict:
         chunk = min(65536, int(info["max_req_input_len"]) - 1)
         count = math.ceil(cap / chunk) + 1
@@ -92,9 +99,14 @@ def probe(base, evict=False, flush=False):
             send(tokens(chunk))
         time.sleep(3)
     if flush:
-        print("HBM eviction:", flush_hbm(http, base, key), flush=True)
+        print("HBM eviction:", flush_hbm(http, base, key, lmcache), flush=True)
     if evict or flush:
         hits = send(target, "3 after eviction")
+        if lmcache:
+            if hits not in ((0, 0, len(prefix)), (0, len(prefix), 0)):
+                raise SystemExit("Pure LMCache reuse not confirmed")
+            print(f"PASS: {len(prefix)} prefix tokens loaded from LMCache")
+            return
         if hits != (0, len(prefix), 0):
             raise SystemExit("Pure DRAM reuse of the full prefix was not confirmed.")
         print(f"PASS: {len(prefix)} prefix tokens loaded from DRAM")

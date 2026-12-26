@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 选择 TileLang 或 Q8 及 CUDA Graph 配置，启动 GLM-5.3-Flash 高吞吐对照服务。
 # SGLang v1.0.0 GLM-5.3-Flash FP8, unified H200 high-throughput recipe.
 # https://github.com/sgl-project/sglang/blob/v1.0.0/docs/src/snippets/configs/zai-org/glm-5.3-flash.jsx#L1331-L1352
 set -euo pipefail
