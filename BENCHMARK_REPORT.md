@@ -33,15 +33,15 @@
 |---|---|---|
 | 启用参数 | `--enable-hierarchical-cache` | `--enable-lmcache --lmcache-config-file <yaml>` |
 | 缓存进程 | SGLang TP 进程内 | [start_lmcache.sh](start_lmcache.sh) 独立启动 MP |
-| DRAM 配置 | `--hicache-size 128`，每 TP rank 128 GB | `--l1-size-gb 953.67431640625`，全机共享 |
-| 全机 DRAM 目标预算 | 8 × 128 GB = 1024 GB | 953.67431640625 GiB = 1024 GB |
+| DRAM 配置 | GLM 用 `--hicache-size 128`，DeepSeek 用 `--hicache-ratio 2` | `--l1-size-gb 953.67431640625`，全机共享 |
+| 全机 DRAM 目标预算 | GLM 为 8 × 128 GB，DeepSeek 按实际页数核算 | 953.67431640625 GiB = 1024 GB |
 | 写入策略 | `--hicache-write-policy write_through` | 脚本未指定 |
 | I/O 后端 / 内存布局 | `--hicache-io-backend kernel` / `--hicache-mem-layout page_first` | 脚本未指定 |
 | MP 分块 / 淘汰策略 | 不适用 | `--chunk-size 256` / `--eviction-policy LRU` |
 | MP 通信 / HTTP 管理端口 | 不适用 | 127.0.0.1 上的 5556 / 18080 |
 | DRAM 测试前的处理 | 补丁 `/flush_hbm_cache` 驱逐 HBM | `/flush_cache` 清理 SGLang 本地缓存，保留 MP |
 
-比较时统一整机 DRAM 预算。实际分配量、可缓存 token 数和状态缓存占用按模型记录。LMCache 的 MP 分块尺寸与 SGLang 的 `page_size` 分别核对。
+DeepSeek 在核实容量前不能视为等预算对比。实际分配量、可缓存 token 数和状态缓存占用按模型记录。LMCache 的 MP 分块尺寸与 SGLang 的 `page_size` 分别核对。
 
 ## 3. 共用测试方法与指标
 
@@ -52,7 +52,7 @@
 | 项目 | 统一测试条件 |
 |---|---|
 | 输入 / 输出 | 4096、32768、65536 token / 1 token，temperature = 0 |
-| 客户端并发 | 1、8。服务端目标并发上限为 8，实际调度批次可拆分 |
+| 客户端并发 | 1、8。服务端上限为 GLM 8、DeepSeek 256，实际调度批次可拆分 |
 | 前缀来源 | cold 目标 0%，hbm 目标 90% 来自显存，dram 目标 90% 来自主机内存 |
 | 对齐 | 默认按服务端 page_size 对齐，核对 `planned_ratio` 与实际分层命中率 |
 | 预热 / 正式 | 每场景预热 1 批，正式 5 批。并发 1 为 5 条，并发 8 为 40 条 |
@@ -164,18 +164,20 @@ bash start_glm53_lmcache.sh --background
 
 ### 5.1 部署参数与运行记录
 
-以下为 [DeepSeek 两套缓存测试](DEEPSEEK.md) 的脚本默认值。实测以服务日志为准。对比结果见 `results/dsv41/comparison.csv`。
+以下为 [DeepSeek 两套缓存测试](DEEPSEEK.md) 的 H200 单机高吞吐配方，待 H20-3e 实机验证。实测以服务日志为准。对比结果见 `results/dsv41/comparison.csv`。
 
 | 参数 | HiCache | LMCache |
 |---|---|---|
 | 服务模型名 / 权重目录 | DeepSeek-V4.1-Flash / `/home/models/DeepSeek-V4.1-Flash` | 同左 |
 | 推理启动脚本 | [start_dsv41_hicache.sh](start_dsv41_hicache.sh) | [start_dsv41_lmcache.sh](start_dsv41_lmcache.sh) |
 | `CUDA_VISIBLE_DEVICES` / `--tp-size` | 0,1,2,3,4,5,6,7 / 8 | 同左 |
-| `--context-length` / `--max-total-tokens` | 69632 / 589824 | 同左 |
-| `--max-running-requests` / `--chunked-prefill-size` | 8 / 4096 | 同左 |
+| 上下文 / 总 token 容量 | 引擎决定，实测 ____ | 引擎决定，实测 ____ |
+| 服务端并发上限 / Prefill 分块 | 256 / 引擎决定 | 同左 |
 | `--mem-fraction-static` | 0.80 | 0.80 |
 | `--attention-backend` | dsv4 | dsv4 |
-| Prefill / Decode CUDA Graph | 均关闭 | 均关闭 |
+| `--ep-size` / `--moe-runner-backend` | 8 / flashinfer_mxfp4 | 同左 |
+| Prefill / Decode CUDA Graph | 引擎决定 / 捕获上限 64 | 同左 |
+| 推理与工具调用解析器 | auto / auto | 同左 |
 | KV Cache 实际 dtype | — | — |
 | 实测 `page_size` / `max_total_num_tokens` | — | — |
 | 主机内存实际分配量 / 上限 | — | — |

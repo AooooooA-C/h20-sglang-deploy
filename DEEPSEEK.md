@@ -2,14 +2,24 @@
 
 在已有 SGLang 1.0.0 容器内进入仓库根目录。先停止 GLM 推理和旧 MP，确认 GPU、主机内存及端口已释放。测试会清理实例缓存，仅用于独占节点。已安装 LMCache 0.5.9 时无需重复安装，否则先按 [README](README.md) 完成安装。
 
-默认目录为 `/home/models/DeepSeek-V4.1-Flash`。若不同，先设置 `export MODEL_PATH=/实际权重目录`。检查 [官方权重配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json) 中的 `deepseek_v41`，使用 [SGLang 的 dsv4 后端](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx)。本组 H20 参数待实机验证。
+默认目录为 `/home/models/DeepSeek-V4.1-Flash`。若不同，先设置 `export MODEL_PATH=/实际权重目录`。检查 [官方权重配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json) 中的 `deepseek_v41`，使用 [SGLang 的 dsv4 后端](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx)。两套推理脚本使用 [SGLang v1.0.0 的 H200 单机 Flash 高吞吐配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/src/snippets/configs/deepseek-ai/deepseek-v4_1.jsx#L246-L264)，待 H20-3e 实测。保留当前镜像、模型路径、服务名、本机地址和指标采集。LMCache MP 为本仓对照实验，官方 H200 配方没有验证这一组合。
 
 | 对照项 | HiCache | LMCache |
 |---|---|---|
-| 并行与容量 | TP8，上下文 69632，总 token 上限 589824 | 同左 |
-| 调度 | 最大并发 8，Prefill 分块 4096，静态显存比例 0.80 | 同左 |
-| CUDA Graph | Prefill 和 Decode 均关闭 | 同左 |
-| 主机缓存 | 每 rank 128 GB，write_through，kernel，page_first | 独立 MP 共享 1024 GB，chunk 256，LRU，仅本机 DRAM |
+| 并行与容量 | TP8 + EP8，dsv4，flashinfer_mxfp4 | 同左 |
+| 调度 | 服务端上限 256，客户端并发 1 / 8，静态显存比例 0.80 | 同左 |
+| CUDA Graph | Decode 捕获上限 64，Prefill 由引擎决定 | 同左 |
+| 上下文 / 总 token 容量 / Prefill 分块 | 由 SGLang 根据模型和设备确定 | 同左 |
+| 推理与工具调用解析器 | auto / auto | 同左 |
+| 主机缓存 | `--hicache-ratio 2`，write_through，kernel，page_first | 独立 MP 共享 1024 GB，chunk 256，LRU，仅本机 DRAM |
+
+TP8 下使用 EP8，避免将专家中间维度 2304 切成 288 而触发 MXFP4 的 128 对齐错误。SGLang v1.0.0 的 DeepSeek V4 主机池按页数比例分配。可用 `DSV41_HICACHE_RATIO` 调整比例，默认 2 不保证每 rank 128 GB。正式比较前请记录实际 DRAM 分配量。
+
+### H20-3e 实机核对
+
+- 先用 `DRY_RUN=1 bash start_dsv41_hicache.sh` 或 `bash start_dsv41_lmcache.sh --dry-run` 查看实际命令。GLM 的 `MAX_RUNNING_REQUESTS` 和 `MAX_TOTAL_TOKENS` 不覆盖 DeepSeek 配方。
+- 观察 MXFP4 初始化、显存分配与 CUDA Graph 捕获。若报错，保留第一段异常和启动命令，两套脚本均不会自动降配。
+- 服务就绪后执行 `bash run_benchmark.sh --status`。核对 TP8、EP8、服务端并发上限和实际 token 容量。按现有脚本检查条件，64K × 8 需要 `max_req_input_len > 65536` 且 `max_total_num_tokens >= 524296`。不足时先讨论参数调整，避免将缺组结果用于完整对比。256 是服务端允许的请求数上限，不保证 256 条长输入同时驻留。
 
 ## 1. HiCache
 

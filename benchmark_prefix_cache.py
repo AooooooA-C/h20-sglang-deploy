@@ -409,6 +409,9 @@ async def run(a):
         config["workload"] = "capacity_aware_v2"
         config["server"] = {key: info.get(key) for key in ("served_model_name", "version", "tp_size",
                             "max_running_requests", "max_total_num_tokens", "max_req_input_len", "page_size",
+                            "ep_size", "moe_runner_backend", "hicache_ratio", "attention_backend",
+                            "mem_fraction_static", "context_length", "chunked_prefill_size",
+                            "cuda_graph_max_bs_decode", "cuda_graph_backend_prefill",
                             "hicache_size", "hicache_write_policy", "hicache_io_backend", "hicache_mem_layout",
                             "mamba_radix_cache_strategy", "mamba_track_interval")}
         (out/"config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")

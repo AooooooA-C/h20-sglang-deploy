@@ -18,34 +18,17 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 PORT="${PORT:-10010}"
 export no_proxy="127.0.0.1,localhost,::1,${HOST:-127.0.0.1}${no_proxy:+,$no_proxy}${NO_PROXY:+,$NO_PROXY}"
 export NO_PROXY="$no_proxy"
-MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-8}"
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-589824}"
-if [[ ! $MAX_RUNNING_REQUESTS =~ ^[1-9][0-9]*$ || ! $MAX_TOTAL_TOKENS =~ ^[1-9][0-9]*$ ]]; then
-    echo "MAX_RUNNING_REQUESTS and MAX_TOTAL_TOKENS must be positive integers" >&2
-    exit 1
-fi
-if (( MAX_TOTAL_TOKENS < MAX_RUNNING_REQUESTS * 65537 )); then
-    echo "Warning: token budget below $MAX_RUNNING_REQUESTS independent 64K inputs plus one output token each." >&2
-fi
 args=(
     --model-path "$MODEL_PATH"
     --served-model-name "$served"
     --trust-remote-code
     --host "${HOST:-127.0.0.1}" --port "$PORT"
-    --tp-size 8
-    --context-length 69632
-    --max-total-tokens "$MAX_TOTAL_TOKENS"
-    --max-running-requests "$MAX_RUNNING_REQUESTS"
-    --chunked-prefill-size 4096
-    --mem-fraction-static 0.80
-    "${attention[@]}"
+    "${model_args[@]}"
     --enable-hierarchical-cache
-    --hicache-size 128
+    "${hicache_capacity[@]}"
     --hicache-write-policy write_through
     --hicache-io-backend kernel
     --hicache-mem-layout page_first
-    --disable-prefill-cuda-graph
-    --disable-decode-cuda-graph
     --enable-metrics
     --log-level info
 )
@@ -94,13 +77,13 @@ v = version('sglang')
 print('SGLang',v,'torch',torch.__version__,'CUDA',torch.version.cuda,'GPUs',torch.cuda.device_count())
 if v.split('+')[0] != '1.0.0' or torch.cuda.device_count()!=8:
     sys.exit('Expected SGLang 1.0.0 and 8 visible GPUs')
-budget = 128 * 8 * 10**9
+budget = 128 * 8 * 10**9 if os.environ["EXPECTED_MODEL_TYPE"] == "glm5_next" else None
 for path in ('/sys/fs/cgroup/memory.max','/sys/fs/cgroup/memory/memory.limit_in_bytes'):
     limit = Path(path)
     if limit.is_file():
         value = limit.read_text().strip()
         print(path, value)
-        if value.isdecimal() and int(value) <= budget:
+        if budget is not None and value.isdecimal() and int(value) <= budget:
             sys.exit('Container memory limit too low for 8 x 128 GB plus runtime.')
         break
 else:

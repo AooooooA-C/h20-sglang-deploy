@@ -28,12 +28,10 @@ logdir=${LOG_PATH:-$PWD/logs}
 log=$logdir/${tag}_lmcache_$(date +%Y%m%d_%H%M%S)_$$.log
 cfg=${log%.log}.yaml
 engine=("${cli[@]}" --model-path "$model" --served-model-name "$served" --trust-remote-code
-        --host "$host" --port "$port" --tp-size 8 --context-length 69632
-        --max-total-tokens "${MAX_TOTAL_TOKENS:-589824}" --max-running-requests "${MAX_RUNNING_REQUESTS:-8}"
-        --chunked-prefill-size 4096 --mem-fraction-static 0.80
-        "${attention[@]}"
+        --host "$host" --port "$port"
+        "${model_args[@]}"
         --enable-lmcache --lmcache-config-file "$cfg"
-        --disable-prefill-cuda-graph --disable-decode-cuda-graph --enable-metrics --log-level info)
+        --enable-metrics --log-level info)
 if [[ $mode != --verify ]]; then
     printf '%q ' "${engine[@]}"; echo
 fi

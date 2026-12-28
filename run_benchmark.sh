@@ -44,6 +44,8 @@ if backend and (bool(info.get("enable_lmcache")) != (backend == "lmcache")
                 or bool(info.get("enable_hierarchical_cache")) != (backend == "hicache")):
     sys.exit(f"Expected backend {backend}. Check the current service.")
 for k in ("served_model_name","tp_size","enable_lmcache","enable_hierarchical_cache","hicache_size",
+          "ep_size","moe_runner_backend","hicache_ratio","attention_backend","mem_fraction_static",
+          "context_length","chunked_prefill_size","cuda_graph_max_bs_decode","cuda_graph_backend_prefill",
           "hicache_write_policy","hicache_io_backend","hicache_mem_layout","max_running_requests",
           "max_total_num_tokens","page_size","mamba_radix_cache_strategy","mamba_track_interval"):
     print(k,info.get(k))
