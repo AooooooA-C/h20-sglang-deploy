@@ -30,4 +30,5 @@ if [[ ${BUILD_FROM_SOURCE:-0} == 1 || ! -x "$venv/bin/lmcache" ]]; then
     "${pip_install[@]}" --no-build-isolation 'lmcache @ git+https://github.com/LMCache/LMCache.git@v0.5.9'
 fi
 "$py" -c 'import torch, lmcache.cuda_ops, grpc; print("MP grpcio", grpc.__version__, "native CUDA ops OK")'
+bash "$dir/start_lmcache.sh" --verify
 bash "$dir/start_glm53_lmcache.sh" --verify

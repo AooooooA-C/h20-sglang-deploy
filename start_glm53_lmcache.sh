@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 启动本机 LMCache 内存缓存进程和 SGLang 服务，退出时清理本次启动的进程。
+# 仅启动 SGLang，连接已运行的本机 LMCache MP，退出时不操作 MP 进程。
 set -euo pipefail
 mode=foreground
 case ${1:-} in
@@ -24,10 +24,8 @@ client="$venv/client"
 if [[ "$venv" == /opt/sglang ]]; then client="$venv"; fi
 cli=("$client/bin/python3" -m sglang.cli.main serve)
 logdir=${LOG_PATH:-$PWD/logs}
-log=${LMC_RUN_LOG:-$logdir/glm53_lmcache_$(date +%Y%m%d_%H%M%S)_$$.log}
+log=$logdir/glm53_lmcache_$(date +%Y%m%d_%H%M%S)_$$.log
 cfg=${log%.log}.yaml
-daemon=("$venv/bin/lmcache" server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
-        --chunk-size 256 --l1-size-gb 953.67431640625 --eviction-policy LRU)
 engine=("${cli[@]}" --model-path "$model" --served-model-name GLM-5.3-Flash --trust-remote-code
         --host "$host" --port "$port" --tp-size 8 --context-length 69632
         --max-total-tokens "${MAX_TOTAL_TOKENS:-589824}" --max-running-requests "${MAX_RUNNING_REQUESTS:-8}"
@@ -36,23 +34,15 @@ engine=("${cli[@]}" --model-path "$model" --served-model-name GLM-5.3-Flash --tr
         --enable-lmcache --lmcache-config-file "$cfg"
         --disable-prefill-cuda-graph --disable-decode-cuda-graph --enable-metrics --log-level info)
 if [[ $mode != --verify ]]; then
-    printf '%q ' "${daemon[@]}"; echo
     printf '%q ' "${engine[@]}"; echo
 fi
 if [[ $mode == --dry-run || ( $mode != --verify && ${DRY_RUN:-0} == 1 ) ]]; then exit 0; fi
-[[ -x "$client/bin/python3" && -x "$venv/bin/lmcache" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
-if [[ $mode != --verify ]]; then
-    mkdir -p "$logdir"
-    echo "Log: $log"
-    if [[ $mode == --background ]]; then
-        nohup env LMC_RUN_LOG="$log" bash "$0" "$model" </dev/null >>"$log" 2>&1 &
-        echo "Launcher PID: $! (startup pending). Stop both: kill -TERM $!"
-        exit 0
-    fi
-    if [[ -z ${LMC_RUN_LOG:-} ]]; then exec > >(trap '' INT TERM; exec tee -a "$log") 2>&1; fi
-fi
+[[ -x "$client/bin/python3" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
 export VIRTUAL_ENV="$client" PATH="$client/bin:$PATH" PYTHONNOUSERSITE=1
 export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+# 本机预热请求绕过代理，同时保留已有的外网代理与例外列表。
+export no_proxy="127.0.0.1,localhost,::1,$host${no_proxy:+,$no_proxy}${NO_PROXY:+,$NO_PROXY}"
+export NO_PROXY="$no_proxy"
 python3 - "$mode" "$model" "$host" "$port" "$mp" "$http" <<'PY'
 import json, socket, sys
 from pathlib import Path
@@ -73,53 +63,35 @@ if sys.argv[1] != '--verify':
     root = Path(sys.argv[2])
     if json.loads((root/'config.json').read_text()).get('model_type') != 'glm5_next' or not any(root.glob('*.safetensors')):
         sys.exit('Check GLM-5.3-Flash weights')
-    for addr, port in zip([sys.argv[3], '127.0.0.1', '127.0.0.1'], sys.argv[4:]):
-        with socket.socket() as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind((addr, int(port)))
-    budget = 8 * 128 * 10**9
-    available = int(next(x for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')).split()[1])*1024
-    limit = Path('/sys/fs/cgroup/memory.max')
-    if limit.exists() and limit.read_text().strip().isdigit():
-        available = min(available, int(limit.read_text()) - int(limit.with_name('memory.current').read_text()))
-    print('LMCache shared budget (bytes)', budget, 'available', available)
-    if available <= budget:
-        sys.exit('Insufficient available memory. Stop the previous service first.')
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((sys.argv[3], int(sys.argv[4])))
+    import time
+    deadline = time.monotonic() + 300
+    print("Waiting for LMCache MP and HTTP ports", *sys.argv[5:])
+    while True:
+        try:
+            for port in sys.argv[5:]:
+                with socket.create_connection(('127.0.0.1', int(port)), timeout=1):
+                    pass
+            break
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                sys.exit(f'LMCache port {port} unavailable: {exc}. Check start_lmcache.sh logs.')
+            time.sleep(1)
 PY
-"$venv/bin/lmcache" server --help | grep -F -- '--l1-size-gb' >/dev/null
 "${cli[@]}" --help | grep -F -- '--lmcache-config-file' >/dev/null
 if [[ $mode == --verify ]]; then echo "Verified imports and CLI flags"; exit 0; fi
 ulimit -l unlimited
+mkdir -p "$logdir"
 printf 'mp_host: 127.0.0.1\nmp_port: %s\n' "$mp" > "$cfg"
-cleanup() {
-    rc=$?
-    trap - EXIT INT TERM
-    for pid in ${server_pid:-} ${daemon_pid:-}; do
-        kill -TERM "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-    done
-    echo "[$(date -Is)] EXIT code=$rc"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" "${daemon[@]}" &
-daemon_pid=$!
-echo "[$(date -Is)] LAUNCHER_PID=$$ LMCACHE_PID=$daemon_pid"
-python3 - "$mp" "$daemon_pid" <<'PY'
-import os, socket, sys, time
-for _ in range(300):
-    os.kill(int(sys.argv[2]), 0)
-    try:
-        with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1):
-            break
-    except OSError:
-        time.sleep(1)
-else:
-    sys.exit('LMCache MP port timed out')
-PY
-kill -0 "$daemon_pid"
-"${engine[@]}" &
-server_pid=$!
-echo "[$(date -Is)] SERVER_PID=$server_pid"
-wait -n "$daemon_pid" "$server_pid"
+echo "Log: $log"
+if [[ $mode == --background ]]; then
+    nohup "${engine[@]}" </dev/null >>"$log" 2>&1 &
+    pid=$!
+    echo "SERVER_PID=$pid" | tee -a "$log"
+    echo "Startup pending. Stop engine: kill -TERM $pid"
+else
+    echo "SERVER_PID=$$" | tee -a "$log"
+    exec "${engine[@]}" > >(tee -a "$log") 2>&1
+fi

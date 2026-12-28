@@ -119,14 +119,19 @@ bash setup_lmcache.sh
 
 脚本从 `/opt/sglang/bin/python3` 读取实际依赖，参考 [LMCache 官方构建](https://github.com/LMCache/LMCache/blob/v0.5.9/docker/Dockerfile.sglang) 从 Git 标签 v0.5.9 编译。额外依赖写入 `/opt/sglang100-lmcache059-mp`。MP 进程优先加载自己的 grpcio 1.78.0，SGLang 进程通过子目录 client 优先加载原镜像的依赖，两边复用原有 Torch。启动脚本自动选择环境，无需 source activate。回到 HiCache 时直接使用原启动脚本。
 
-启动服务时使用下方命令。
+**分两步启动**。两个服务有独立的 PID 和日志。旧版联动脚本已退出时，先重新启动一次 LMCache。若已独立启动 MP，可直接执行第 2 步。
 
 ```bash
-# 启动 LMCache 和 SGLang 两个进程，记录日志和 PID。
+# 1. 启动 LMCache MP，共享 1024 GB DRAM 预算。保留打印的 LMCACHE_PID。
+bash start_lmcache.sh --background
+
+# 2. 仅启动 SGLang，连接已有的 MP。保留打印的 SERVER_PID。
 bash start_glm53_lmcache.sh --background
 ```
 
-启动脚本先运行 LMCache MP，等待本机 5556 端口监听，再启动 SGLang。LMCache 管理端口为本机 18080，推理地址默认 `http://127.0.0.1:10010`。可通过 `LMCACHE_PORT`、`LMCACHE_HTTP_PORT`、`HOST`、`PORT` 调整。脚本会打印日志路径，日志和自动生成的 YAML 放在 `logs/`。等 SGLang 就绪后，在独占实例上执行：
+第 2 步在前台检查模型并等待本机 MP 端口 5556 和管理端口 18080，最多等待约 300 秒，再后台启动推理服务。两步使用相同的 `LMCACHE_PORT` 和 `LMCACHE_HTTP_PORT`。推理地址默认 `http://127.0.0.1:10010`，可通过 `HOST`、`PORT` 调整。SGLang 预热会绕过本机代理。日志分别为 `logs/lmcache_mp_*.log` 和 `logs/glm53_lmcache_*.log`，连接 YAML 与推理日志同名。
+
+**SGLang 启动失败时**，查看推理日志，确认旧推理进程已退出、MP 仍运行，修正后只重跑第 2 步。若 MP 已退出，先检查 MP 日志，再从第 1 步开始。后台打印 PID 仅表示进程已提交启动。等推理服务就绪后，在独占实例上执行以下检查。
 
 ```bash
 # 只读检查服务状态、后端和并发上限。
@@ -144,7 +149,14 @@ bash run_benchmark_timing.sh --allow-flush --quick --lmcache-dram-only
 bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only
 ```
 
-停止时使用启动时打印的 `kill -TERM` 命令，目标为 **LAUNCHER_PID**。启动脚本会依次停止 SGLang 和本次启动的 LMCache，释放内存。前台启动可去掉 `--background`，按 Ctrl+C 退出。
+停止时将下列占位符替换为启动时打印的实际 PID。只重启 SGLang 时保留 MP，结束整轮测试时先等推理进程退出，再停止 MP 释放主机内存。前台模式可在两个终端分别运行，按 Ctrl+C 只停止当前终端的服务。
+
+```bash
+# 停止推理服务
+kill -TERM <SERVER_PID>
+# 确认推理服务退出后，按需停止缓存服务
+kill -TERM <LMCACHE_PID>
+```
 
 | 对照项 | HiCache 原始基线 | LMCache |
 |---|---|---|

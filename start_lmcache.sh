@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# 单独启动 LMCache MP，保留共享 DRAM 池，独立于 SGLang 的生命周期。
+set -euo pipefail
+mode=foreground
+case ${1:-} in
+    --verify|--background|--dry-run) mode=$1; shift ;;
+esac
+if [[ $# != 0 ]]; then
+    echo "Usage: bash $0 [--verify|--background|--dry-run]" >&2
+    exit 2
+fi
+mp=${LMCACHE_PORT:-5556}
+http=${LMCACHE_HTTP_PORT:-18080}
+for p in "$mp" "$http"; do
+    [[ $p =~ ^[1-9][0-9]{0,4}$ && $p -le 65535 ]] || { echo "Invalid port $p"; exit 2; }
+done
+[[ $mp != "$http" ]] || { echo "MP and HTTP ports must differ"; exit 2; }
+venv=${LMCACHE_VENV:-/opt/sglang100-lmcache059-mp}
+logdir=${LOG_PATH:-$PWD/logs}
+log=$logdir/lmcache_mp_$(date +%Y%m%d_%H%M%S)_$$.log
+daemon=("$venv/bin/lmcache" server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
+        --chunk-size 256 --l1-size-gb 953.67431640625 --eviction-policy LRU)
+if [[ $mode != --verify ]]; then
+    printf '%q ' "${daemon[@]}"; echo
+fi
+if [[ $mode == --dry-run || ( $mode != --verify && ${DRY_RUN:-0} == 1 ) ]]; then exit 0; fi
+[[ -x "$venv/bin/lmcache" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
+export VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" PYTHONNOUSERSITE=1
+export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+"$venv/bin/lmcache" server --help | grep -F -- '--l1-size-gb' >/dev/null
+if [[ $mode == --verify ]]; then echo "Verified LMCache CLI"; exit 0; fi
+ulimit -l unlimited
+python3 - "$mp" "$http" <<'PY'
+import socket, sys
+from pathlib import Path
+for port in sys.argv[1:]:
+    try:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(('127.0.0.1', int(port)))
+    except OSError as exc:
+        sys.exit(f'Cannot bind port {port}: {exc}. Is LMCache already running?')
+budget = 8 * 128 * 10**9
+available = int(next(x for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')).split()[1])*1024
+limit = Path('/sys/fs/cgroup/memory.max')
+if limit.exists() and limit.read_text().strip().isdigit():
+    available = min(available, int(limit.read_text()) - int(limit.with_name('memory.current').read_text()))
+print('LMCache shared budget (bytes)', budget, 'available', available)
+if available <= budget:
+    sys.exit('Insufficient available memory. Stop the previous service first.')
+PY
+mkdir -p "$logdir"
+echo "Log: $log"
+if [[ $mode == --background ]]; then
+    nohup "${daemon[@]}" </dev/null >>"$log" 2>&1 &
+    pid=$!
+    echo "LMCACHE_PID=$pid" | tee -a "$log"
+    echo "Startup pending. Stop daemon: kill -TERM $pid"
+else
+    echo "LMCACHE_PID=$$" | tee -a "$log"
+    exec "${daemon[@]}" > >(tee -a "$log") 2>&1
+fi
