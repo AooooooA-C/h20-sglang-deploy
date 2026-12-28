@@ -31,12 +31,29 @@ bash start_h20_container.sh
 ```bash
 # HiCache 首次安装或升级 HBM 驱逐补丁。用过 main 版也要升级，支持 DeepSeek 滑动窗口。
 bash patch_hbm.sh
+```
 
-# LMCache 首次创建独立环境、安装 0.5.9 并检查连接器和 CLI。无需 HBM 补丁。
+HiCache 应显示 `Verified /flush_hbm_cache`，详见[补丁说明](hbm/README.md)。仅测试 HiCache 可直接进入第 3 步。
+
+### 方案三 · 复用已有 SGLang v1.0.0 容器
+
+Docker Hub 超时也可以继续使用当前容器。进入仓库根目录，停止旧推理服务。需要能访问 GitHub 和 Python 包源，容器内有 Git、nvcc、C++ 编译器及可写的 /opt。无需删除旧的 `/opt/sglang100-lmcache059`，无需重新打 HiCache 补丁。
+
+```bash
+# 更新当前分支，清除曾用于旧方案的环境路径覆盖。
+git pull --ff-only
+unset LMCACHE_VENV
+
+# 检查原镜像中的 SGLang、Torch、CUDA 和新环境的包可见性，不安装依赖。
+bash setup_lmcache.sh --check
+
+# 使用当前 Torch 和 CUDA 为 H20 编译 LMCache 0.5.9，验证原生扩展、连接器和 CLI。
 bash setup_lmcache.sh
 ```
 
-HiCache 应显示 `Verified /flush_hbm_cache`，详见[补丁说明](hbm/README.md)。LMCache 应显示 `Verified imports and CLI flags`。安装需要网络，源码编译还需要 git、nvcc。默认复用容器的 Torch，预编译包不兼容时用 `BUILD_FROM_SOURCE=1 bash setup_lmcache.sh` 重建。参考 [LMCache v0.5.9 适配器](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/sglang/unified_kv_adapter.py)。
+看到 `Verified imports and CLI flags` 后再启动。安装每个新容器执行一次。默认使用 8 个编译任务，如编译内存紧张可运行 `MAX_JOBS=2 bash setup_lmcache.sh`。重建已安装的扩展可使用 `BUILD_FROM_SOURCE=1 bash setup_lmcache.sh`。安装检查失败时保留首个错误和前面的版本输出，不要在原镜像环境里手动降级 grpcio。
+
+脚本从 `/opt/sglang/bin/python3` 读取实际依赖，参考 [LMCache 官方构建](https://github.com/LMCache/LMCache/blob/v0.5.9/docker/Dockerfile.sglang) 从 Git 标签 v0.5.9 编译。额外依赖写入 `/opt/sglang100-lmcache059-mp`。MP 进程优先加载自己的 grpcio 1.78.0，SGLang 进程通过子目录 client 优先加载原镜像的依赖，两边复用原有 Torch。启动脚本自动选择环境，无需 source activate。回到 HiCache 时直接使用原启动脚本。
 
 ## 3. 每轮选择一条启动命令
 
