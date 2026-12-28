@@ -99,11 +99,29 @@ bash run_benchmark.sh --allow-flush
 
 在同一个容器内依次测试两种后端。先停止原服务，确认 8 张卡和服务端口已释放。已有 HiCache 补丁可以保留。以下是 GLM-5.3-Flash 原始基线的对照配置，待 H20 实机验证。
 
-首次安装依赖并检查版本、GPU、连接器导入及命令行参数。看到 `Verified imports and CLI flags` 后再启动。
+### 方案三 · 复用已有 SGLang v1.0.0 容器
+
+Docker Hub 超时也可以继续使用当前容器。进入仓库根目录，停止旧推理服务。需要能访问 GitHub 和 Python 包源，容器内有 Git、nvcc、C++ 编译器及可写的 /opt。无需删除旧的 `/opt/sglang100-lmcache059`，无需重新打 HiCache 补丁。
 
 ```bash
-# 创建独立环境并安装 LMCache，每个新容器首次运行一次。
+# 更新当前分支，清除曾用于旧方案的环境路径覆盖。
+git pull --ff-only
+unset LMCACHE_VENV
+
+# 检查原镜像中的 SGLang、Torch、CUDA 和新环境的包可见性，不安装依赖。
+bash setup_lmcache.sh --check
+
+# 使用当前 Torch 和 CUDA 为 H20 编译 LMCache 0.5.9，验证原生扩展、连接器和 CLI。
 bash setup_lmcache.sh
+```
+
+看到 `Verified imports and CLI flags` 后再启动。安装每个新容器执行一次。默认使用 8 个编译任务，如编译内存紧张可运行 `MAX_JOBS=2 bash setup_lmcache.sh`。重建已安装的扩展可使用 `BUILD_FROM_SOURCE=1 bash setup_lmcache.sh`。安装检查失败时保留首个错误和前面的版本输出，不要在原镜像环境里手动降级 grpcio。
+
+脚本从 `/opt/sglang/bin/python3` 读取实际依赖，参考 [LMCache 官方构建](https://github.com/LMCache/LMCache/blob/v0.5.9/docker/Dockerfile.sglang) 从 Git 标签 v0.5.9 编译。额外依赖写入 `/opt/sglang100-lmcache059-mp`。MP 进程优先加载自己的 grpcio 1.78.0，SGLang 进程通过子目录 client 优先加载原镜像的依赖，两边复用原有 Torch。启动脚本自动选择环境，无需 source activate。回到 HiCache 时直接使用原启动脚本。
+
+启动服务时使用下方命令。
+
+```bash
 # 启动 LMCache 和 SGLang 两个进程，记录日志和 PID。
 bash start_glm53_lmcache.sh --background
 ```
@@ -137,7 +155,7 @@ bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only
 
 **仅限纯主机内存配置使用 `--lmcache-dram-only`**。SGLang 可能将独立进程回读计入 `storage`。此参数确认没有磁盘、远端等其他存储，允许将回读归入 `dram_ratio`。原始计数保存在 `requests.jsonl` 的 `raw_host` 和 `raw_storage`，汇总表用 `backend` 区分后端。命中来源或数量不符合预期时停止测试。探针显示原始计数。
 
-依赖采用 [SGLang v1.0.0 的 MP 接口](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/mem_cache/storage/lmcache/README.md) 和 [LMCache v0.5.9 适配器](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/sglang/unified_kv_adapter.py)。安装脚本使用独立环境 `/opt/sglang100-lmcache059`，保留镜像的 PyTorch、SGLang 和 Transformers 版本。Torch 2.14.0 + CUDA 13.0 优先使用预编译包，其他组合使用镜像内的 nvcc 和 Git 从指定标签编译。预编译包加载失败可运行 `BUILD_FROM_SOURCE=1 bash setup_lmcache.sh`。仅查看启动参数可运行 `bash start_glm53_lmcache.sh --dry-run`。
+依赖采用 [SGLang v1.0.0 的 MP 接口](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/mem_cache/storage/lmcache/README.md) 和 [LMCache v0.5.9 适配器](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/sglang/unified_kv_adapter.py)。仅查看启动参数可运行 `bash start_glm53_lmcache.sh --dry-run`。
 
 ## 高吞吐方案对照
 

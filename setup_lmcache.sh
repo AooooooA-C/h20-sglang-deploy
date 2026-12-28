@@ -1,30 +1,33 @@
 #!/usr/bin/env bash
-# 创建独立 Python 环境，安装固定版本的 LMCache 并检查依赖和 GPU。
+# 方案三：在现有 SGLang 容器内使用原有 Torch 编译 LMCache，不向 /opt/sglang 安装包。
 set -euo pipefail
-venv=${LMCACHE_VENV:-/opt/sglang100-lmcache059}
-[[ "$venv" = /* && "$venv" != / ]] || exit 2
-python3 -m venv --system-site-packages "$venv"
-export PATH="$venv/bin:$PATH"
-python3 - <<'PY' > "$venv/engine.constraints"
-from importlib.metadata import version
-if version("sglang").split("+")[0] != "1.0.0":
-    raise SystemExit("Expected SGLang 1.0.0")
-for name in ("torch", "sglang", "transformers"):
-    print(name + "==" + version(name))
-PY
-cat "$venv/engine.constraints"
-if [[ ${BUILD_FROM_SOURCE:-0} == 1 ]] || ! python3 -c 'import torch,sys; sys.exit(torch.__version__.split("+")[0]!="2.14.0" or torch.version.cuda!="13.0")'; then
-    command -v nvcc || { echo "Source build needs CUDA toolkit (nvcc)"; exit 1; }
-    export MAX_JOBS=${MAX_JOBS:-8} TORCH_CUDA_ARCH_LIST=9.0
-    python3 -m pip install ninja 'packaging>=24.2' 'setuptools>=77.0.3,<81' 'setuptools_scm>=8' grpcio==1.78.0 grpcio-tools==1.78.0 wheel
-    # Force rebuilding only LMCache, even after installing a wheel of the same version.
-    python3 -m pip install --no-cache-dir --force-reinstall --no-deps --no-build-isolation \
-        'lmcache @ git+https://github.com/LMCache/LMCache.git@v0.5.9'
-    package='lmcache==0.5.9'
-    extra=()
-else
-    package='lmcache==0.5.9'
-    extra=(--only-binary=lmcache)
+dir="$(cd "$(dirname "$0")" && pwd)"
+base=${SGLANG_PYTHON:-/opt/sglang/bin/python3}
+venv=${LMCACHE_VENV:-/opt/sglang100-lmcache059-mp}
+[[ -x "$base" && "$venv" = /* && "$venv" != / ]] || { echo "Check SGLANG_PYTHON and LMCACHE_VENV" >&2; exit 2; }
+[[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || { echo "Usage: bash $0 [--check]"; exit 2; }
+export LMCACHE_VENV="$venv" SGLANG_PYTHON="$base"
+unset PIP_TARGET PIP_PREFIX PIP_USER PYTHONHOME
+export PYTHONNOUSERSITE=1
+"$base" "$dir/lmcache_env.py" "$venv"
+export VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH"
+py="$venv/bin/python3"
+"$py" -m pip --version
+"$py" -c 'import torch,sglang; print("Torch", torch.__version__, "CUDA", torch.version.cuda, "SGLang", sglang.__file__)'
+if [[ ${1:-} == --check ]]; then
+    echo "Environment check passed. No packages installed."
+    exit 0
 fi
-python3 -m pip install -c "$venv/engine.constraints" "${extra[@]}" "$package"
-bash "$(dirname "$0")/start_glm53_lmcache.sh" --verify
+if [[ ${BUILD_FROM_SOURCE:-0} == 1 || ! -x "$venv/bin/lmcache" ]]; then
+    command -v nvcc || { echo "CUDA toolkit (nvcc) required"; exit 1; }
+    export MAX_JOBS=${MAX_JOBS:-8} TORCH_CUDA_ARCH_LIST=9.0
+    pip_install=("$py" -m pip install --no-cache-dir -c "$venv/engine.constraints")
+    # v0.5.9 requirements/build.txt. The gRPC pin belongs only to the MP environment.
+    "${pip_install[@]}" ninja 'packaging>=24.2' 'setuptools>=77.0.3,<81' 'setuptools_scm>=8' grpcio==1.78.0 grpcio-tools==1.78.0 wheel
+    if [[ ${BUILD_FROM_SOURCE:-0} == 1 && -x "$venv/bin/lmcache" ]]; then
+        "$py" -m pip uninstall -y lmcache
+    fi
+    "${pip_install[@]}" --no-build-isolation 'lmcache @ git+https://github.com/LMCache/LMCache.git@v0.5.9'
+fi
+"$py" -c 'import torch, lmcache.cuda_ops, grpc; print("MP grpcio", grpc.__version__, "native CUDA ops OK")'
+bash "$dir/start_glm53_lmcache.sh" --verify

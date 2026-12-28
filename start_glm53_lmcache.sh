@@ -18,13 +18,17 @@ for p in "$port" "$mp" "$http"; do
     [[ $p =~ ^[1-9][0-9]{0,4}$ && $p -le 65535 ]] || { echo "Invalid port $p"; exit 2; }
 done
 [[ $mp != "$http" && $port != "$mp" && $port != "$http" ]] || exit 2
-venv=${LMCACHE_VENV:-/opt/sglang100-lmcache059}
+venv=${LMCACHE_VENV:-/opt/sglang100-lmcache059-mp}
+client="$venv/client"
+# The official integrated image can also be selected via LMCACHE_VENV=/opt/sglang.
+if [[ "$venv" == /opt/sglang ]]; then client="$venv"; fi
+cli=("$client/bin/python3" -m sglang.cli.main serve)
 logdir=${LOG_PATH:-$PWD/logs}
 log=${LMC_RUN_LOG:-$logdir/glm53_lmcache_$(date +%Y%m%d_%H%M%S)_$$.log}
 cfg=${log%.log}.yaml
-daemon=(lmcache server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
+daemon=("$venv/bin/lmcache" server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
         --chunk-size 256 --l1-size-gb 953.67431640625 --eviction-policy LRU)
-engine=(sglang serve --model-path "$model" --served-model-name GLM-5.3-Flash --trust-remote-code
+engine=("${cli[@]}" --model-path "$model" --served-model-name GLM-5.3-Flash --trust-remote-code
         --host "$host" --port "$port" --tp-size 8 --context-length 69632
         --max-total-tokens "${MAX_TOTAL_TOKENS:-589824}" --max-running-requests "${MAX_RUNNING_REQUESTS:-8}"
         --chunked-prefill-size 4096 --mem-fraction-static 0.80
@@ -35,8 +39,8 @@ if [[ $mode != --verify ]]; then
     printf '%q ' "${daemon[@]}"; echo
     printf '%q ' "${engine[@]}"; echo
 fi
-if [[ $mode == --dry-run || ${DRY_RUN:-0} == 1 ]]; then exit 0; fi
-[[ -x "$venv/bin/python3" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
+if [[ $mode == --dry-run || ( $mode != --verify && ${DRY_RUN:-0} == 1 ) ]]; then exit 0; fi
+[[ -x "$client/bin/python3" && -x "$venv/bin/lmcache" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
 if [[ $mode != --verify ]]; then
     mkdir -p "$logdir"
     echo "Log: $log"
@@ -47,16 +51,15 @@ if [[ $mode != --verify ]]; then
     fi
     if [[ -z ${LMC_RUN_LOG:-} ]]; then exec > >(trap '' INT TERM; exec tee -a "$log") 2>&1; fi
 fi
-export PATH="$venv/bin:$PATH"
-# The image's sglang entrypoint uses the system interpreter.
-site=$("$venv/bin/python3" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
-export PYTHONPATH="$site${PYTHONPATH:+:$PYTHONPATH}"
+export VIRTUAL_ENV="$client" PATH="$client/bin:$PATH" PYTHONNOUSERSITE=1
 export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 python3 - "$mode" "$model" "$host" "$port" "$mp" "$http" <<'PY'
 import json, socket, sys
 from pathlib import Path
 from importlib.metadata import version
-import torch
+import torch, grpc
+import lmcache.cuda_ops
+print("SGLang Python", sys.executable, "grpcio", grpc.__version__)
 from lmcache.integration.sglang.unified_kv_adapter import SGLangUnifiedKVAdapter
 from sglang.srt.mem_cache.storage.lmcache.lmcache_unified_radix_cache import LMCacheUnifiedRadixCache
 for name, want in [('sglang','1.0.0'), ('lmcache','0.5.9')]:
@@ -83,8 +86,8 @@ if sys.argv[1] != '--verify':
     if available <= budget:
         sys.exit('Insufficient available memory. Stop the previous service first.')
 PY
-lmcache server --help | grep -F -- '--l1-size-gb' >/dev/null
-sglang serve --help | grep -F -- '--lmcache-config-file' >/dev/null
+"$venv/bin/lmcache" server --help | grep -F -- '--l1-size-gb' >/dev/null
+"${cli[@]}" --help | grep -F -- '--lmcache-config-file' >/dev/null
 if [[ $mode == --verify ]]; then echo "Verified imports and CLI flags"; exit 0; fi
 ulimit -l unlimited
 printf 'mp_host: 127.0.0.1\nmp_port: %s\n' "$mp" > "$cfg"
@@ -100,7 +103,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-"${daemon[@]}" &
+VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" "${daemon[@]}" &
 daemon_pid=$!
 echo "[$(date -Is)] LAUNCHER_PID=$$ LMCACHE_PID=$daemon_pid"
 python3 - "$mp" "$daemon_pid" <<'PY'
