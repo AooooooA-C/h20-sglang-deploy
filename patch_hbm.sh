@@ -138,4 +138,4 @@ else
     git apply --check "$patch" || true
     exit 1
 fi
-echo "Next: MODEL=glm or MODEL=deepseek followed by bash start_hicache.sh --background"
+echo "Next: bash start_glm53_hicache.sh --background or bash start_dsv41_hicache.sh --background"

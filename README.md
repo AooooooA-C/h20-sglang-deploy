@@ -2,6 +2,15 @@
 
 **DeepSeek 用户**请看 [DeepSeek 两套缓存测试](DEEPSEEK.md)。下面的命令以 GLM 为例。
 
+每个入口的 `args` 数组列出该组合的完整 SGLang 参数。调整某个组合时只需编辑对应脚本。
+
+| 模型 | HiCache | LMCache |
+|---|---|---|
+| GLM-5.3-Flash | [start_glm53_hicache.sh](start_glm53_hicache.sh) | [start_glm53_lmcache.sh](start_glm53_lmcache.sh) |
+| DeepSeek-V4.1-Flash | [start_dsv41_hicache.sh](start_dsv41_hicache.sh) | [start_dsv41_lmcache.sh](start_dsv41_lmcache.sh) |
+
+四个入口共用 [common/server_utils.sh](common/server_utils.sh) 处理环境检查、日志和进程管理。LMCache 的独立 MP 服务仍由 [start_lmcache.sh](start_lmcache.sh) 启动。可在任一入口命令前加 `DRY_RUN=1` 预览参数。
+
 SGLang v1.0.0，GLM 服务端并发上限为 8，DeepSeek 使用 H200 单机高吞吐配方，上限为 256。两者均测试客户端并发 1 和 8。GLM 的 HiCache 每卡主机缓存预算 128 GB，DeepSeek 使用 `--hicache-ratio 2`。对比 **LMCache** 时复用第 1 步的容器，直接跳到 [LMCache 启动与验证](#lmcache-启动与验证)，无需 HiCache 补丁。
 
 准备好带 Docker 和 NVIDIA Container Toolkit 的 Linux 独占测试机，将本仓库放在 `/home` 或 `/mnt` 下，可信模型权重放在 `/home/models/GLM-5.3-Flash`。在宿主机进入仓库根目录。已有容器可直接在容器内从第 2 步开始。

@@ -1,4 +1,32 @@
 #!/usr/bin/env bash
-# 启动 deepseek 的 SGLang + lmcache 推理服务。需先启动独立 MP。
-export MODEL=deepseek
-exec bash "$(dirname "$0")/start_sglang_lmcache.sh" "$@"
+# 启动 DeepSeek-V4.1-Flash + LMCache，连接独立运行的本机 MP 服务。
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/common/server_utils.sh"
+
+tag=dsv41
+served=DeepSeek-V4.1-Flash
+expected=deepseek_v41
+init_lmcache_client "$@"
+
+# SGLang v1.0.0 H200 单机高吞吐配置。EP8 保留完整的 2304 维专家分片。
+args=(
+    --model-path "$model"
+    --served-model-name "$served"
+    --trust-remote-code
+    --host "$host" --port "$port"
+    --tp-size 8
+    --ep-size 8
+    --mem-fraction-static 0.8
+    --attention-backend dsv4
+    --moe-runner-backend flashinfer_mxfp4
+    --max-running-requests 256
+    --cuda-graph-max-bs-decode 64
+    --reasoning-parser auto
+    --tool-call-parser auto
+    --enable-lmcache
+    --lmcache-config-file "$cfg"
+    --enable-metrics
+    --log-level info
+)
+launch_lmcache_client "${cli[@]}" "${args[@]}"
