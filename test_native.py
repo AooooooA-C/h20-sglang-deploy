@@ -11,11 +11,15 @@ from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from benchmark_prefix_cache import options, run, percentile, prefix_plan, cases
+from benchmark_native import options, run, prefix_plan, cases, native_engine
 
 
 class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        engine = native_engine()
+        tok = patch.object(engine, "get_tokenizer")
+        tok.start().return_value.encode.return_value = [1]
+        self.addCleanup(tok.stop)
         self.device, self.host = {}, {}
         self.resets = self.evictions = 0
         self.primes = 0
@@ -33,12 +37,15 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
+        env = patch.dict(os.environ, MODEL_PATH=".")
+        env.start()
+        self.addCleanup(env.stop)
         self.args = ["--base-url", str(self.server.make_url("/")), "--output-dir", tmp.name,
                      "--num-prompts", "8", "--allow-flush", "--warmup-batches", "0"]
 
     async def info(self, req):
         mp = getattr(self, "mp", False)
-        return web.json_response(dict(enable_hierarchical_cache=not mp, enable_lmcache=mp, max_req_input_len=69632,
+        return web.json_response(dict(served_model_name="GLM-5.3-Flash", model_path=".", enable_hierarchical_cache=not mp, enable_lmcache=mp, max_req_input_len=69632,
                                       page_size=getattr(self, "page_size", 256),
                                       max_total_num_tokens=589824, max_running_requests=8))
 
@@ -69,13 +76,17 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         ids = obj["input_ids"]
         key = tuple(ids[:32])
         meta = dict(prompt_tokens=len(ids), completion_tokens=1)
-        if not obj["stream"]:
+        if len(ids) not in (4096,32768,65536):
             self.primes += 1
             self.assertNotIn(key, self.host)
             self.device[key] = self.host[key] = ids
-            return web.json_response({"meta_info": meta})
+            return web.Response(text='data: '+json.dumps(dict(text="x",meta_info=meta))+"\n\ndata: [DONE]\n\n",content_type="text/event-stream")
         self.active += 1
         self.peak = max(self.peak, self.active)
+        if hasattr(self, "barrier"):
+            if self.active == 8:
+                self.barrier.set()
+            await asyncio.wait_for(self.barrier.wait(), timeout=10)
         await asyncio.sleep(.002)
         self.active -= 1
         prefix = self.host.get(key, [])
@@ -84,8 +95,6 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         k = len(prefix)
         device = k if key in self.device else int(self.mixed and k > 0)
         meta.update(cached_tokens=k, cached_tokens_details=dict(device=device, host=k-device))
-        if getattr(self, "timed", False):
-            meta.update(first_token_latency=.125, prefill_latency=.1, queue_time=0.)
         if getattr(self, "mp", False):
             meta["cached_tokens_details"] = dict(device=device, host=0, storage=k-device, storage_backend="LMCache")
         if k:
@@ -99,7 +108,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(req)
         await response.write(b'data: {"meta_info":{"completion_tokens":0}}\n\n')
-        data = json.dumps({"meta_info": meta}).encode()
+        data = json.dumps({"text":"x","meta_info": meta}).encode()
         await response.write(b"data: " + data + b"\n\n")
         await response.write(b"data: [DONE]\n\n")
         return response
@@ -108,14 +117,16 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
     async def test_matrix(self):
         with contextlib.redirect_stdout(io.StringIO()):
             rows = await run(options(self.args))
-        self.assertEqual((len(rows), self.resets, self.evictions, self.peak), (18, 12, 27, 8))
+        self.assertEqual((len(rows), self.resets, self.evictions), (18, 12, 27))
+        self.assertLessEqual(self.peak, 8)
+        self.assertGreaterEqual(self.peak, 1)
         folder = next(self.out.iterdir())
         self.assertEqual(json.loads((folder/"summary.json").read_text()), rows)
         self.assertEqual(len((folder/"summary.csv").read_text().splitlines()), 19)
         for row in rows:
             self.assertEqual(row["requests"], 8)
-            self.assertAlmostEqual(row["req_s"]*row["measured_s"], 8)
-            self.assertGreater(row["ttft_mean_ms"], 0)
+            self.assertAlmostEqual(row["request_throughput"]*row["measured_s"], 8)
+            self.assertGreater(row["mean_ttft_ms"], 0)
             for tier in ["hbm", "dram"]:
                 expected = row["prefix_tokens"]/row["input_len"] if row["source"] == tier else 0
                 self.assertEqual(row[tier+"_ratio"], expected)
@@ -130,29 +141,6 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((folder/"summary.json").exists())
 
     @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="testing")
-    async def test_timing(self):
-        self.timed = True
-        args = self.args + ["--server-timing", "--input-len", "4096", "--concurrency", "8"]
-        rows = await run(options(args))
-        self.assertEqual(len(rows), 3)
-        for r in rows:
-            self.assertEqual(r["client_ttft_mean_ms"], r["ttft_mean_ms"])
-            self.assertEqual(r["server_ttft_p95_ms"], 125.)
-            self.assertEqual(r["prefill_latency_mean_ms"], 100.)
-            self.assertEqual(r["queue_time_count"], 8)
-            self.assertEqual(r["queue_time_mean_ms"], 0.)
-            self.assertAlmostEqual(r["total_tok_s"], 4097*r["req_s"])
-        raw = json.loads(next(self.out.glob("*/requests.jsonl")).read_text().splitlines()[0])
-        self.assertEqual(raw["server_ttft_ms"], 125.)
-
-    async def test_missing_timing(self):
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            rows = await run(options(self.args + ["--server-timing", "--input-len", "4096",
-                                                 "--concurrency", "1", "--cache-source", "cold"]))
-        self.assertIn("WARNING: server_ttft", output.getvalue())
-        self.assertIsNone(rows[0]["server_ttft_mean_ms"])
-        self.assertEqual(rows[0]["queue_time_count"], 0)
-
     async def test_lmcache_persistent_daemon(self):
         self.mp = self.missing_patch = True
         args = self.args + ["--input-len", "4096"]
@@ -173,7 +161,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["last_batch"], 1)
         self.assertEqual(rows[0]["requests"], 9)
         self.assertEqual(rows[0]["hbm_ratio"], 130/144)
-        self.assertEqual(percentile([1, 3], .5), 2)
+
 
     async def test_unauthorized(self):
         self.reject_admin = True
@@ -212,6 +200,14 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(k % 256 == 0 and 0 < k < n for k, _ in p))
         lengths = [k for k, _ in prefix_plan(4096, 8, .9, 104, 256)]
         self.assertEqual((lengths.count(3584), lengths.count(3840)), (62, 42))
+
+    async def test_eight_in_flight(self):
+        # Do not respond until the whole client wave has reached the server.
+        self.barrier = asyncio.Event()
+        rows = await run(options(self.args + ["--concurrency", "8", "--input-len", "4096",
+                                              "--cache-source", "cold"]))
+        self.assertEqual(self.peak, 8)
+        self.assertEqual(rows[0]["completed"], 8)
 
     async def test_paired_reuse(self):
         args = self.args[:4] + ["--input-len", "4096", "--allow-flush"]

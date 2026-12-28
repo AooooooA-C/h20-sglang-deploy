@@ -27,4 +27,4 @@ else
     extra=(--only-binary=lmcache)
 fi
 python3 -m pip install -c "$venv/engine.constraints" "${extra[@]}" "$package"
-bash "$(dirname "$0")/start_glm53_lmcache.sh" --verify
+bash "$(dirname "$0")/start_lmcache.sh" --verify

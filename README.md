@@ -1,242 +1,101 @@
-# 单机 8 × H20-3e 部署 GLM-5.3-Flash
+# H20 单机 8 卡 · SGLang 原生 Benchmark
 
-SGLang v1.0.0，默认允许同时运行 **8 条请求**。HiCache 每卡主机缓存预算 128 GB。对比 **LMCache** 时复用第 1 步的容器，直接跳到 [LMCache 启动与验证](#lmcache-启动与验证)，无需 HiCache 补丁。
+`native-benchmark` 分支只保留一种性能测试方式。客户端直接调用 [SGLang v1.0.0 serving.py](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/benchmark/serving.py) 的 `async_request_sglang_generate` 和 `calculate_metrics`。本仓库控制前缀、分批并发、清缓存和结果校验。四种组合都需要在 H20 上验证，文末的旧日志仅用于解释 GLM 内存分配。
 
-准备好带 Docker 和 NVIDIA Container Toolkit 的 Linux 独占测试机，将本仓库放在 `/home` 或 `/mnt` 下，可信模型权重放在 `/home/models/GLM-5.3-Flash`。在宿主机进入仓库根目录。已有容器可直接在容器内从第 2 步开始。
+| 模型 | HiCache | LMCache | 默认权重路径 |
+|---|---|---|---|
+| GLM-5.3-Flash | TP8，TileLang | TP8，TileLang | `/home/models/GLM-5.3-Flash` |
+| [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json) | TP8，dsv4 | TP8，dsv4 | `/home/models/DeepSeek-V4.1-Flash` |
 
-## 1. 启动 Docker 容器
+每种组合测 4K、32K、64K 输入 × 并发 1、8 × 冷请求、HBM 目标 90%、DRAM 目标 90%，每请求输出 1 token。每轮 **18 组**，四轮合计 **72 组**。一次只启动一个服务。
 
-在宿主机运行，脚本会创建并进入 `sglang-h20`，工作目录仍是本仓库。
+## 1. 获取分支并进入容器
+
+在宿主机的 /home 或 /mnt 下单独克隆分支，保留原 main 工作目录。已有容器可在容器内进入同一目录，跳到第 2 步。
+
+```bash
+git clone --branch native-benchmark --single-branch https://github.com/AooooooA-C/h20-sglang-deploy.git h20-native
+cd h20-native
+```
+
+新环境使用以下命令创建并进入 `lmsysorg/sglang:v1.0.0` 容器。容器使用特权、宿主机网络和可写挂载，仅在可信独占节点运行。启动和分词会加载本地模型代码，只使用可信权重。
 
 ```bash
 bash start_h20_container.sh
 ```
 
-容器使用 `lmsysorg/sglang:v1.0.0`、特权模式和宿主机网络，允许写入宿主机的 /home、/mnt、/tmp、/root/.cache。仅在可信测试机上运行。后续操作均在同一容器内执行。
+## 2. 准备缓存后端
 
-## 2. 打补丁
-
-先停止旧服务。下面的脚本为 HiCache 安装或升级仅驱逐 HBM 的接口。看到 `Verified /flush_hbm_cache` 即可继续，重启服务后生效。
+先停掉旧服务。在容器的仓库根目录执行，测哪个后端就准备哪个。两者都测可依次执行。
 
 ```bash
+# HiCache 首次安装或升级 HBM 驱逐补丁。用过 main 版也要升级，支持 DeepSeek 滑动窗口。
 bash patch_hbm.sh
-```
 
-补丁增加只驱逐 HBM 的管理接口，保留已有 DRAM 备份。重建容器后需重新安装。[实现与回退说明](hbm/README.md)
-
-## 3. 启动服务
-
-首次部署可先用下面的原始基线。要比较 TileLang、Q8 和 Breakable CUDA Graph，改用[高吞吐方案对照](#高吞吐方案对照)中的一条启动命令。每次只运行一个服务。
-
-```bash
-bash start_glm53_hicache.sh --background
-```
-
-默认地址为 `http://127.0.0.1:10010`。脚本打印日志路径和跟踪命令。等待日志出现 `The server is fired up and ready to roll!`。后台启动返回提示符时，模型可能还在加载。
-
-## 4. 测性能
-
-**仅在独占实例运行。压测会清空整个实例的缓存。请勿与业务流量共用服务。**
-
-HiCache 选以下一条命令即可。推荐使用新版，同时采集客户端 TTFT、服务端 TTFT、Prefill 耗时和排队时间，保留原有吞吐与命中率指标。想先验证 4K 并发 1 的三种场景，可在 `--allow-flush` 后加 `--quick`。
-
-```bash
-bash run_benchmark_timing.sh --allow-flush
-```
-
-如需沿用原版，只统计客户端 TTFT、吞吐与命中率，使用下面的命令。
-
-```bash
-bash run_benchmark.sh --allow-flush
-```
-
-脚本会检查容量和缓存接口，再跑 **18 组**。每组预热 1 批、正式测 **5 批**。并发 1 每组测 5 条，并发 8 每组测 40 条，共 405 条正式请求。打开 `results/时间戳/summary.csv`，按相同输入长度和并发比较 TTFT、吞吐和实际命中率。只有终端显示 `Completed 18/18` 才代表全部跑完。
-
-| 输入 | 输出 | 客户端并发 | 缓存场景 |
-|---|---|---|---|
-| 4K、32K、64K | 1 token | 1、8 | 未命中、HBM 目标 90%、DRAM 目标 90% |
-
-默认按每组正式请求的总输入量分配命中页。当前 256-token 页配置下，三种输入长度的组目标都能达到 90%。实际比例看 `hbm_ratio` 和 `dram_ratio`。默认样本少，优先比较平均 TTFT、P50 和吞吐，P99 仅供参考。
-
-| 可选测试 | 命令 |
-|---|---|
-| 只测冷请求 | `bash run_benchmark.sh --allow-flush --cache-source cold` |
-| 只测 HBM | `bash run_benchmark.sh --allow-flush --cache-source hbm` |
-| 只测 DRAM，自动预埋 | `bash run_benchmark.sh --allow-flush --cache-source dram` |
-| 每组重复 10 批 | `bash run_benchmark.sh --allow-flush --repeat 10` |
-| 每组固定 104 条正式请求 | `bash run_benchmark.sh --allow-flush --num-prompts 104` |
-
-`--repeat` 和 `--num-prompts` 二选一。所有模式都维持客户端分批并发，等本批全部返回后再发下一批。
-
-<details>
-<summary>可选操作与故障排查</summary>
-
-| 需求 | 命令或处理方式 |
-|---|---|
-| 查看服务参数、最新日志的 TP0 缓存分配和服务 PID | `bash run_benchmark.sh --status` |
-| 仅验证 HBM 和 DRAM 回读，会驱逐 HBM | `bash run_benchmark.sh --check` |
-| 快速试跑 4K、并发 1 的三种场景 | `bash run_benchmark.sh --allow-flush --quick` |
-| 指定其他权重路径 | 在启动命令末尾加上模型目录 |
-| 预览启动参数 | `DRY_RUN=1 bash start_glm53_hicache.sh` |
-| 停止服务 | 核对最新日志中的 SERVER_PID 和进程命令后，向该 PID 发送 SIGTERM。不要误停启动脚本。 |
-| 检查或回退补丁 | `bash patch_hbm.sh check` 或停服后执行 `bash patch_hbm.sh revert` |
-
-启动脚本会尝试将当前进程的 memlock 提高至 unlimited，检查权重、版本、GPU 数和 cgroup 内存上限。命令行路径优先于 MODEL_PATH，默认路径为 /home/models/GLM-5.3-Flash。每次启动单独写入 `logs/`，文件名含容器时间和进程号。高吞吐脚本还会在文件名中标注配置、Prefill 后端和图模式。
-
-原始基线脚本在日志末尾记录 EXIT 行，包含退出阶段、退出码和启动脚本收到的信号。高吞吐脚本直接启动服务，不追加 EXIT 行。停止后台服务前先核对日志中的 SERVER_PID。前台 Ctrl+C 通常对应 SIGINT。
-
-| 接口 | 如何判断 |
-| --- | --- |
-| `/health` | 应显示 `health HTTP 200`。SGLang v1.0.0 成功时响应正文为空，省去 `-w` 时可能看不到任何输出。 |
-| `/v1/models` | 检查 `data[0].id` 为 `GLM-5.3-Flash`，本配置的 `max_model_len` 为 69632。 |
-| `/generate` | 检查 `meta_info.completion_tokens` 为 1。一次实测中输入为 3 tokens，输出“首都”对应 1 token。具体文字可变。 |
-
-短请求返回 `cached_tokens: 0` 和 `cached_tokens_details: null` 属于正常情况。没有命中时 SGLang 不提供分层计数，无法据此判断 HiCache 是否启用。用 `--check` 验证长前缀。首次请求的延迟不作为稳态压测结果。验证期间保持服务运行，Ctrl+C 会停止前台服务。
-
-</details>
-
-## LMCache 启动与验证
-
-在同一个容器内依次测试两种后端。先停止原服务，确认 8 张卡和服务端口已释放。已有 HiCache 补丁可以保留。以下是 GLM-5.3-Flash 原始基线的对照配置，待 H20 实机验证。
-
-首次安装依赖并检查版本、GPU、连接器导入及命令行参数。看到 `Verified imports and CLI flags` 后再启动。
-
-```bash
-# 创建独立环境并安装 LMCache，每个新容器首次运行一次。
+# LMCache 首次创建独立环境、安装 0.5.9 并检查连接器和 CLI。无需 HBM 补丁。
 bash setup_lmcache.sh
-# 启动 LMCache 和 SGLang 两个进程，记录日志和 PID。
-bash start_glm53_lmcache.sh --background
 ```
 
-启动脚本先运行 LMCache MP，等待本机 5556 端口监听，再启动 SGLang。LMCache 管理端口为本机 18080，推理地址默认 `http://127.0.0.1:10010`。可通过 `LMCACHE_PORT`、`LMCACHE_HTTP_PORT`、`HOST`、`PORT` 调整。脚本会打印日志路径，日志和自动生成的 YAML 放在 `logs/`。等 SGLang 就绪后，在独占实例上执行：
+HiCache 应显示 `Verified /flush_hbm_cache`，详见[补丁说明](hbm/README.md)。LMCache 应显示 `Verified imports and CLI flags`。安装需要网络，源码编译还需要 git、nvcc。默认复用容器的 Torch，预编译包不兼容时用 `BUILD_FROM_SOURCE=1 bash setup_lmcache.sh` 重建。参考 [LMCache v0.5.9 适配器](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/sglang/unified_kv_adapter.py)。
 
-```bash
-# 只读检查服务状态、后端和并发上限。
-bash run_benchmark.sh --status
-# 验证冷请求、HBM 复用及清空本地缓存后的 LMCache 回读。
-bash run_benchmark.sh --check
-# 试跑 4K、并发 1，检查四项计时和三种命中情况。
-bash run_benchmark_timing.sh --allow-flush --quick --lmcache-dram-only
-```
+## 3. 每轮选择一条启动命令
 
-确认 `enable_lmcache True`、`enable_hierarchical_cache False`，探针显示 `PASS: 4096 prefix tokens loaded from LMCache`，快速测试完成 3/3 后再跑完整 18 组：
-
-```bash
-# 完整采集客户端和服务端指标。沿用原版时改用 run_benchmark.sh。
-bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only
-```
-
-停止时使用启动时打印的 `kill -TERM` 命令，目标为 **LAUNCHER_PID**。启动脚本会依次停止 SGLang 和本次启动的 LMCache，释放内存。前台启动可去掉 `--background`，按 Ctrl+C 退出。
-
-| 对照项 | HiCache 原始基线 | LMCache |
-|---|---|---|
-| 相同参数 | TP8、TileLang、上下文 69632、总 token 589824、并发上限 8、分块预填充 4096、静态显存比例 0.80、关闭两种 CUDA Graph | 同左 |
-| 后端 | `--enable-hierarchical-cache` | `--enable-lmcache --lmcache-config-file`，独立 MP 进程 |
-| 主机缓存 | 每个 TP rank 128 GB | 全机共享 1024 GB，`--l1-size-gb 953.67431640625` 按 GiB 换算，按需分配，LRU，chunk 256。两者预算相同，实际驻留和可缓存 token 数可能不同 |
-| DRAM 测试前 | 补丁 `/flush_hbm_cache` | 原生 `/flush_cache` 重置 SGLang 本地缓存，独立 MP 进程保留数据。每次压测随机隔离前缀，防止上一次的缓存影响冷请求 |
-
-**仅限纯主机内存配置使用 `--lmcache-dram-only`**。SGLang 可能将独立进程回读计入 `storage`。此参数确认没有磁盘、远端等其他存储，允许将回读归入 `dram_ratio`。原始计数保存在 `requests.jsonl` 的 `raw_host` 和 `raw_storage`，汇总表用 `backend` 区分后端。命中来源或数量不符合预期时停止测试。探针显示原始计数。
-
-依赖采用 [SGLang v1.0.0 的 MP 接口](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/mem_cache/storage/lmcache/README.md) 和 [LMCache v0.5.9 适配器](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/sglang/unified_kv_adapter.py)。安装脚本使用独立环境 `/opt/sglang100-lmcache059`，保留镜像的 PyTorch、SGLang 和 Transformers 版本。Torch 2.14.0 + CUDA 13.0 优先使用预编译包，其他组合使用镜像内的 nvcc 和 Git 从指定标签编译。预编译包加载失败可运行 `BUILD_FROM_SOURCE=1 bash setup_lmcache.sh`。仅查看启动参数可运行 `bash start_glm53_lmcache.sh --dry-run`。
-
-## 高吞吐方案对照
-
-第 3 步使用的 [原始基线脚本](start_glm53_hicache.sh) 用于复现已有测试。下面的 [高吞吐脚本](start_glm53_high_throughput.sh) 参考 [SGLang v1.0.0 的 H200 高吞吐配置](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/src/snippets/configs/zai-org/glm-5.3-flash.jsx#L1331-L1352)。**在 H20 上建议先跑 A，再跑 B**。四种方案已做命令预览，尚未在 H20 上完成性能验证。
-
-### 每轮选择一条启动命令
-
-| 方案 | 启动命令 | `--dsa-prefill-backend` | `--cuda-graph-backend-prefill` |
-|---|---|---|---|
-| A · TileLang | `bash start_glm53_high_throughput.sh --background` | `tilelang` | 自动 |
-| B · Q8 | `bash start_glm53_high_throughput.sh --background --q8` | `flashmla_sparse_q8` | 自动 |
-| C · TileLang + BCG | `bash start_glm53_high_throughput.sh --background --bcg` | `tilelang` | `breakable` |
-| D · Q8 + BCG | `bash start_glm53_high_throughput.sh --background --q8 --bcg` | `flashmla_sparse_q8` | `breakable` |
-
-- **Q8** 只改变稀疏 Prefill 的计算路径。B 和 D 要求 SM90 及支持该算子的 SGLang 构建。四组都用 BF16 存储 KV，Decode 都用 TileLang。[Q8 实现说明](https://github.com/sgl-project/sglang/pull/41790)
-- **BCG** 指 Breakable CUDA Graph。`--bcg` 只指定 Prefill 图后端。表中“自动”表示脚本未传该参数，实际选择由 SGLang 决定。结合启动日志和目标批次的 `cuda graph` 字段确认是否执行了图。
-
-### 原始基线、A–D 与 Cookbook 的参数差异
-
-| SGLang 参数 | 原始基线 | H20 方案 A–D | 加 `--cookbook` 后 |
-|---|---|---|---|
-| `--tp-size` / `--ep-size` | 8 / 自动 | 8 / 8 | 8 / 8 |
-| `--moe-runner-backend` | 自动 | `deep_gemm` | `deep_gemm` |
-| `--mamba-full-memory-ratio` | 自动 | 0.9 | 0.9 |
-| `--kv-cache-dtype` | 自动，实测 BF16 | `bfloat16` | `bfloat16` |
-| DSA Prefill / Decode | TileLang / TileLang | 按上表 / TileLang | 按上表 / TileLang |
-| CUDA Graph Prefill / Decode | 两阶段显式关闭 | 按上表 / 自动 | 按上表 / 自动 |
-| `--enable-hierarchical-cache` / `--hicache-size` | 开启 / 128 GB 每卡 | 开启 / 128 GB 每卡 | 开启 / 32 GB 每卡 |
-| `--hicache-write-policy` / `--hicache-io-backend` / `--hicache-mem-layout` | `write_through` / `kernel` / `page_first` | 同原始基线 | 自动 |
-| `--context-length` / `--max-total-tokens` | 69632 / 589824 | 69632 / 589824 | 自动 |
-| `--max-running-requests` / `--chunked-prefill-size` | 8 / 4096 | 8 / 4096 | 自动 |
-| `--mem-fraction-static` | 0.80 | 0.80 | 自动 |
-| `--enable-metrics` | 开启 | 开启 | 未指定 |
-| `--served-model-name` | `GLM-5.3-Flash` | `GLM-5.3-Flash` | 未指定 |
-| `--trust-remote-code` | 开启 | 未指定 | 未指定 |
-
-`--cookbook` 可叠加到 A–D 任一命令。例如 `bash start_glm53_high_throughput.sh --background --cookbook --q8 --bcg` 对应 H200 高吞吐模板的 Q8、BCG、L1 + L2 组合。切换后先用 `bash run_benchmark.sh --status` 核对实际容量、并发和写策略。自动配置未必满足 8 条独立 64K 输入的预算。给高吞吐启动命令加 `--dry-run` 可只打印完整参数。
-
-### 如何比较结果
-
-1. 每次切换方案前先停止上一轮服务。保持模型权重、镜像、输入长度、并发、请求数和随机种子一致。
-2. 服务就绪后执行第 4 步。建议按方案分目录保存，例如 A 用 `bash run_benchmark.sh --allow-flush --output-dir results/A`，其他轮替换目录名。每轮保留对应的启动日志，四轮共 72 组。
-3. 在各自的 `summary.csv` 中按 `input_len`、`concurrency` 和 `source` 匹配行，先核对 `hbm_ratio`、`dram_ratio`，再对比 `ttft_mean_ms`、`ttft_p50_ms`、`req_s` 和 `input_tok_s`。
-4. **A 对 B、C 对 D** 比较 Q8 的影响。**A 对 C、B 对 D** 比较显式启用 BCG 与自动策略的差异。原始基线与 A 同时改变了 EP、MoE、Mamba 和图策略，只适合比较整套配置。
-
-## 压测结果分析
-
-8 条无共享前缀的 64K 输入合计 524,288 tokens。按每条再留 1 个输出位置估算为 524,296 tokens。启动脚本默认将 GPU 池上限设为 589,824，给页对齐和调度留余量。实机已确认服务端报告并发上限 8、GPU 池 589,824 tokens、页大小和 Mamba 跟踪间隔均为 256。完整压测仍需实机验证。启动后用 `/server_info` 检查实际容量，并重新核对主机池分配。下方历史实测容量仅对应原配置。
-
-并发 8 不保证单次前向计算恰好有 8 条请求。SGLang 会动态调度，且长输入按 4,096 token 分块预填充。输出只有 1 token 时尤其要区分客户端并发与实际批大小。若要对比服务端限流，分别设置 `MAX_RUNNING_REQUESTS=1` 和 `8` 并重启，保持客户端负载和 token 上限一致。
-
-`--check` 的复用请求包含 4,096 个共享 token 和 256 个新 token，完整复用时命中率为 94.12%。该脚本用于检查命中来源，不统计 90% 命中场景的性能。
-
-### 前缀复用与三阶段测试
-
-每个输入长度、并发组合按 Cold → HBM → DRAM 运行，可以只选其中一个或多个阶段。同一随机种子和配置可复现请求。新版本采用固定前缀工作集，与旧版逐条独立预埋的负载不同。对照方案应使用同一版脚本和参数。
-
-1. **Cold** 清空两层缓存，使用彼此独立的输入，每条必须命中 0 token。
-2. **HBM** 清空两层后一次性预埋所需前缀，每批复用这些前缀。同批各请求使用不同前缀，每次请求的后缀都不同。命中必须全部来自设备。
-3. **DRAM** 紧接相同配置的 HBM 阶段时沿用已写入的主机备份。单独运行时先清空两层，再自行预埋。每批（含预热批）发送前都调用 `/flush_hbm_cache`。只接受完整命中指定主机前缀且 HBM、存储命中均为 0 的结果。
-
-按默认配置，整轮只需 33 条前缀写入，DRAM 阶段实际驱逐 36 次，另有 1 次空池接口检查。启动预热和正式批次都逐条校验来源、命中数和输出长度。混合命中、丢失前缀或多命中旧后缀时停止，不把失败组写入汇总。
-
-### 为什么每条请求的前缀长度会不同
-
-先将本组正式请求的目标命中总量就近取整到完整页，再沿请求顺序均匀分配。预热批不参与分配比例统计。以下为默认 5 批、页大小 256 的计划。每个长度都有独立前缀，避免依赖长前缀的中间 Mamba 检查点。
-
-| 输入 tokens | 短 / 长前缀 tokens | 并发 1 短 / 长条数 | 并发 8 短 / 长条数 | 组计划命中率 |
-|---:|---:|---:|---:|---:|
-| 4096 | 3584 / 3840 | 3 / 2 | 24 / 16 | 90% |
-| 32768 | 29440 / 29696 | 4 / 1 | 32 / 8 | 90% |
-| 65536 | 58880 / 59136 | 3 / 2 | 24 / 16 | 90% |
-
-指定 `--num-prompts` 时允许最后一批不足并发上限，记录在 `last_batch`。此时按页取整后不一定正好 90%，例如 4K、104 条为 90.024%。指定 `--hit-ratio` 时 0 生成 Cold 组，正比例用于选中的 HBM 和 DRAM 阶段。
-
-### 如何读结果
-
-新版 `run_benchmark_timing.sh` 在同一批请求上增加下列指标，沿用原版的缓存控制和逐请求校验。统计公式参考 [SGLang v1.0.0 serving benchmark](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/benchmark/serving.py)，由本仓库的 Python + aiohttp 脚本执行。分批计时排除了驱逐和预埋，不能直接与官方连续发压的整轮吞吐比较。
-
-| requests.jsonl 字段 | 来源及含义 |
+| 本轮要测的服务 | 后台启动命令 |
 |---|---|
-| `client_ttft_ms` | 等同原有 `ttft_ms`，客户端发起请求到首个输出 token |
-| `server_ttft_ms` | SGLang `meta_info.first_token_latency`，服务端接收请求到首 token |
-| `prefill_latency_ms` | `meta_info.prefill_latency`，进入前向计算到 Prefill 完成的时间，不能单独代表缓存回读耗时 |
-| `queue_time_ms` | `meta_info.queue_time`，服务端记录的排队时间 |
+| GLM + HiCache | `MODEL=glm bash start_hicache.sh --background` |
+| GLM + LMCache | `MODEL=glm bash start_lmcache.sh --background` |
+| DeepSeek + HiCache | `MODEL=deepseek bash start_hicache.sh --background` |
+| DeepSeek + LMCache | `MODEL=deepseek bash start_lmcache.sh --background` |
 
-服务端字段从秒换算为毫秒。汇总表按正式请求给出有效样本数、均值、总体标准差和 P50/P90/P95/P99，例如 `server_ttft_count`、`server_ttft_mean_ms`、`server_ttft_p95_ms`。先核对各项 `*_count` 与 `requests` 是否一致。缺失值记为 null，统计时跳过，全缺失时 CSV 留空并告警。若无服务端数据，检查启动参数 `--enable-metrics` 及 [SGLang 计时字段](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/observability/req_time_stats.py)。新增 `total_tok_s` 为每秒输入与输出 token 数之和。
+- 在 `logs/` 中查看本次日志，等待 `The server is fired up and ready to roll!`。前台启动可省略 `--background`。预览命令可在最前面加 `DRY_RUN=1`。
+- 默认服务地址为 `127.0.0.1:10010`。如需更换，在启动和压测终端设置相同的 HOST、PORT。自定义权重路径时在两个终端都设置 MODEL_PATH，或压测时加 `--tokenizer /本地权重目录`。
+- **切换组合前先执行第 4 步**。测完后，HiCache 给日志中的 SERVER_PID 发送 SIGTERM，LMCache 用启动时打印的 `kill -TERM` 命令停止 LAUNCHER_PID 和两个子进程。核对进程、端口和 GPU 已释放，再启动下一轮。
+- 两个基线均设置上下文 69632、总 token 上限 589824、并发上限 8、分块 Prefill 4096、静态显存比例 0.80，关闭 Prefill 和 Decode CUDA Graph。另保留 GLM 专用高吞吐启动脚本供单独实验，勿将该配置与 LMCache 基线直接对比。
 
-每次运行写入独立的 `results/时间戳/`。config.json 记录配置，requests.jsonl 包含逐请求计数和 TTFT，summary.csv 与 summary.json 每完成一组就更新。比例列取值为 0 到 1。
+## 4. 验证并测性能
 
-- `requests.jsonl` 的 `prefix_tokens` 是单条计划命中长度，`prefix_group` 标识组内复用的前缀。汇总的 `prefix_tokens` 是平均值，`prefix_min` 和 `prefix_max` 是范围，`planned_ratio` 为按页对齐的组目标。
-- `primed_groups` 为本阶段新写入的前缀数，`reused_hbm_plan` 表示是否沿用上个 HBM 阶段的预埋。`prime_s` 为写入请求耗时，`evict_s` 为本阶段 HBM 驱逐和重试耗时。两者均不计入 `measured_s`。终端最后显示整轮墙钟时间。
-- TTFT 从客户端开始发送已序列化的请求到收到首个含输出 token 的 /generate 流事件，包含网络与排队。汇总 Mean、P50、P90、P99，单位毫秒。
-- 每批同时发出 C 条请求，等全部流结束再准备下一批。客户端并发与服务端实际调度批大小可能不同。吞吐分母为各正式批次耗时之和，排除构造、预热、重置和驱逐。此指标反映分批请求的吞吐。
-- req_s 为请求每秒，input_tok_s 包含命中部分，uncached_input_tok_s 只计未命中输入。每请求输出 1 token，output_tok_s 与 req_s 相等。
+在同一容器内运行。**仅在独占实例使用**，检查命中和正式压测都会修改整个实例的缓存。
+
+```bash
+# 查看健康状态、模型名、缓存后端和实际容量。
+bash run_benchmark_native.sh --status
+
+# 验证冷请求、4096 token 的 HBM 命中和驱逐后的回读。看到 PASS 再继续。
+bash run_benchmark_native.sh --check
+```
+
+先按本轮后端快速验证 4K、并发 1 的三种场景。确认 `Completed 3/3` 后执行同一行的完整测试。
+
+| 后端 | 快速验证 | 正式压测 |
+|---|---|---|
+| HiCache | `bash run_benchmark_native.sh --allow-flush --quick` | `bash run_benchmark_native.sh --allow-flush` |
+| LMCache | `bash run_benchmark_native.sh --allow-flush --quick --lmcache-dram-only` | `bash run_benchmark_native.sh --allow-flush --lmcache-dram-only` |
+
+正式压测每组预热 1 批、测量 5 批，共 405 条正式请求。完成标志为 `Completed 18/18`。只测某个场景可追加 `--cache-source cold`、`--cache-source hbm` 或 `--cache-source dram`。增加样本可加 `--repeat 10`。若 64K × 8 容量不足，先用 `--input-len 4096 --concurrency 1 8` 定位问题，不把子集当完整结果。
+
+## 结果解读
+
+每次运行单独写入 `results/时间戳/`。在四轮的 `summary.csv` 或 `summary.json` 中按 model、backend、input_len、concurrency 和 source 对照。保留 `config.json`、逐请求 `requests.jsonl` 和服务日志用于复核。
+
+| 字段 | 含义 |
+|---|---|
+| mean_ttft_ms、median_ttft_ms、p90_ttft_ms、p95_ttft_ms、p99_ttft_ms | 官方客户端从发请求到首个非空文本的延迟，单位毫秒。样本少时优先看均值和中位数 |
+| request_throughput、input_throughput | 每秒请求数、每秒逻辑输入 token 数，包含缓存命中部分，无法据此单独推算 GPU Prefill 算力 |
+| output_throughput、total_throughput | 每秒输出 token 数、每秒输入与输出 token 总数。只输出 1 token，不解读 TPOT 和 ITL |
+| concurrency、native_concurrency | 客户端每批发出的请求上限、官方按请求耗时计算的平均并发。服务端可能将一批请求拆开调度 |
+| measured_s、prime_s、evict_s | 正式各批耗时之和、预埋时间、驱逐时间。仅第一项传入官方统计函数，区别于官方 CLI 连续发压的整轮耗时 |
+| planned_ratio、hbm_ratio、dram_ratio、miss_ratio | 按页对齐的计划命中率、实际各层命中率和未命中率，数值范围 0 到 1 |
+
+### 如何保证缓存来源
+
+1. 冷请求使用不同前缀。HBM 先写入独立前缀，再换后缀复用。DRAM 在每批前驱逐本地缓存，复用相同的预埋前缀。独立测试 DRAM 时会自动预埋。按服务页大小分配命中页，4K、256-token 页下交替使用 3584 和 3840 token，目标为整组 90%，快速测试会有取整误差。
+2. HiCache 每个 TP rank 预算 128 GB，使用 write_through、kernel、page_first。补丁通过 `/flush_hbm_cache` 回收设备上的 KV 与关联 Mamba 或滑动窗口条目，保留主机缓存。遇到 HTTP 400、422 或混合命中需检查日志和补丁，不能把结果认作纯 DRAM。
+3. LMCache MP 使用本机 5556 和管理端口 18080，chunk 256，LRU。全机共享 1024 GB 预算，按 GiB 换算为 953.67431640625，按需分配。原生 `/flush_cache` 重置 SGLang 本地树，MP 进程保留数据，每次运行随机隔离前缀。只有本地纯 DRAM 配置才可传 `--lmcache-dram-only`，它允许把 SGLang 的 storage 回读归入 DRAM，原值见 raw_host、raw_storage。
+4. 逐请求核对命中数和来源，缺失有效 TTFT、命中不符或服务报错会停止。保留失败现场，优先看终端首个错误、最近的服务日志和 requests.jsonl。原生入口不再汇总自定义服务端计时字段。
 
 ## 实机启动记录与缓存容量
 
-以下记录来自原配置（并发上限 4，GPU token 池 294,912）。新默认配置的分配量请用 `bash run_benchmark.sh --status` 复核。
+以下记录来自原配置（并发上限 4，GPU token 池 294,912）。新默认配置的分配量请用 `bash run_benchmark_native.sh --status` 复核。
 
 2026-12-24，单机 8 张 H20-3e、SGLang v1.0.0、GLM-5.3-Flash、TP8。TP0–TP7 的缓存分配日志一致，随后服务返回 HTTP 200 并报告就绪。**每个 TP rank 的 HiCache 主机池合计约 128.76 GB，整机约 1,030.08 GB。** 这次日志确认了缓存初始化，尚未验证 DRAM 回读、90% 前缀命中率、吞吐或 TTFT。
 
@@ -282,20 +141,3 @@ TP8 的各 rank 共同处理同一批序列。物理内存可以跨 rank 相加�
 | 64K（65,536 tokens） | 4 | 31 |
 
 **验证 DRAM 命中**  连续重复一条 64K 请求可能直接命中 GPU。先预热目标前缀，等待写入主机池，再调用 `/flush_hbm_cache`。旧版探针的 `--evict` 则用不同前缀的请求对 GPU 池施加容量压力。最后重发带目标前缀的请求，检查 `/generate` 返回的 `meta_info.cached_tokens_details`。仅当 `device=0`、`host` 达到目标且 `storage` 为 0 或缺省时，才将该次复用归为纯 DRAM 命中。测试 90% 时，按整组的 `Σ host / Σ prompt_tokens` 核验，预热和驱逐请求不参与统计。
-
-## 原始基线默认配置与排查
-
-| 参数 | 默认值 |
-|---|---|
-| 张量并行 | TP8 |
-| 主机缓存预算 | 每个 rank 128 GB，8 卡合计约 954 GiB，另留系统和运行时空间 |
-| HiCache | write_through、kernel、page_first |
-| DSA 预填充和解码 | TileLang |
-| 上下文 / 总 token 池上限 | 69632 / 589824 |
-| 并发上限 / 预填充分块 | 8 / 4096 |
-| 静态显存比例 | 0.80 |
-| CUDA Graph | 预填充和解码均关闭 |
-
-若 memlock 提升失败，检查容器启动参数和 ulimit -Hl。若内存分配失败，检查主机 MemAvailable、容器上限和服务日志中的各池分配量。GPU 空闲显存不足时，先核对其他任务占用。
-
-参考 [SGLang v1.0.0](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) 与 [HiCache 配置源码](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/fields/memory.py)。

@@ -7,7 +7,7 @@ import json
 import math
 import os
 import random
-import statistics
+from dataclasses import asdict
 import time
 from collections import Counter
 from datetime import datetime
@@ -17,8 +17,18 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-SERVER_TIMES = {"server_ttft": "first_token_latency",
-                "prefill_latency": "prefill_latency", "queue_time": "queue_time"}
+def native_engine():
+    from importlib.metadata import version
+    if version("sglang").split("+")[0] != "1.0.0":
+        raise RuntimeError("Use the SGLang v1.0.0 container")
+    from sglang.benchmark import serving
+    if "cached_tokens_details" not in serving.RequestFuncOutput.__dataclass_fields__:
+        raise RuntimeError("SGLang benchmark lacks cache reporting")
+    serving.set_global_args(argparse.Namespace(
+        temperature=0., top_p=1., disable_ignore_eos=False, disable_stream=False,
+        return_logprob=False, return_routed_experts=False, logprob_start_len=-1,
+        top_logprobs_num=0, token_ids_logprob=None, cache_report=True, header=None))
+    return serving
 
 
 def options(argv=None):
@@ -36,7 +46,7 @@ def options(argv=None):
     count.add_argument("--num-prompts", type=int, help="Fixed measured requests per case instead of --repeat")
     p.add_argument("--warmup-batches", type=int, default=1)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--server-timing", action="store_true", help="Also record SGLang timing metadata")
+    p.add_argument("--tokenizer", help="Local tokenizer folder, defaults to server model path")
     p.add_argument("--lmcache-dram-only", action="store_true",
                    help="Confirm the LMCache daemon has only local DRAM storage")
     p.add_argument("--output-dir", type=Path, default=Path("results"))
@@ -121,78 +131,31 @@ def make_prefixes(a, spec):
             for idx, group in enumerate(groups)}
 
 
-async def prime(session, prefixes, c):
+async def generate(engine, a, ids):
+    req = engine.RequestFuncInput(prompt=ids, api_url=a.base_url + "/generate",
+        prompt_len=len(ids), output_len=1, model=a.model, lora_name=None,
+        image_data=None, extra_request_body={})
+    out = await engine.async_request_sglang_generate(req)
+    if not out.success:
+        raise RuntimeError(out.error[:800])
+    if out.prompt_len != len(ids) or out.output_len != 1 or out.ttft <= 0:
+        raise RuntimeError("Invalid native sample: check token counts and nonempty streamed text")
+    return out
+
+
+async def prime(engine, a, prefixes, c):
     groups = list(prefixes.values())
     for i in range(0, len(groups), c):
-        await asyncio.gather(*(request(session, payload(ids, False), len(ids), False)
-                               for ids in groups[i:i+c]))
+        await asyncio.gather(*(generate(engine, a, ids) for ids in groups[i:i+c]))
 
 
-def payload(ids, stream):
-    return json.dumps({"input_ids": ids, "stream": stream,
-                       "sampling_params": {"temperature": 0, "max_new_tokens": 1,
-                                           "ignore_eos": True}}, separators=(",", ":")).encode()
-
-
-def check_count(m, n):
-    if m["prompt_tokens"] != n or m["completion_tokens"] != 1:
-        raise ValueError(f"Expected {n} input tokens and one output token")
-    finish = m.get("finish_reason")
-    if isinstance(finish, dict) and finish.get("type") == "abort":
-        raise ValueError("Server aborted request")
-
-
-def milliseconds(value):
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        return value * 1000
-    return None
-
-
-async def request(session, body, n, stream, server_timing=False):
-    start = time.perf_counter()
-    async with session.post("/generate", data=body, headers={"Content-Type": "application/json"},
-                            allow_redirects=False) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"/generate HTTP {resp.status}: {(await resp.text())[:300]}")
-        if not stream:
-            check_count((await resp.json())["meta_info"], n)
-            return
-        first = meta = None
-        timing = {}
-        async for line in resp.content:
-            received = time.perf_counter()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                break
-            event = json.loads(data)
-            if "error" in event:
-                raise RuntimeError(str(event["error"])[:300])
-            m = event.get("meta_info", {})
-            if server_timing:
-                for name, field in SERVER_TIMES.items():
-                    value = milliseconds(m.get(field))
-                    if value is not None:
-                        timing[name + "_ms"] = value
-            if m.get("completion_tokens", 0) > 0:
-                if first is None:
-                    first = received
-                meta = m
-        else:
-            raise RuntimeError("Truncated /generate stream")
-        if first is None:
-            raise RuntimeError("No output token in stream")
-        check_count(meta, n)
-        d = meta.get("cached_tokens_details") or {}
-        if meta["cached_tokens"] and not {"device", "host"} <= d.keys():
-            raise RuntimeError("Missing device/host counts. Cannot verify the cache source.")
-        if server_timing:
-            timing["client_ttft_ms"] = (first-start)*1000
-            for name in SERVER_TIMES:
-                timing.setdefault(name + "_ms", None)
-        return dict(ttft_ms=(first-start)*1000, cached=meta["cached_tokens"], **timing,
-                    hbm=d.get("device", 0), dram=d.get("host", 0), storage=d.get("storage", 0))
+def counters(out):
+    details = out.cached_tokens_details or {}
+    if out.cached_tokens and not {"device", "host"} <= details.keys():
+        raise RuntimeError("Cannot verify cache source without device/host counts")
+    return dict(ttft_ms=out.ttft*1000, cached=out.cached_tokens,
+                hbm=details.get("device", 0), dram=details.get("host", 0),
+                storage=details.get("storage", 0))
 
 
 async def reset(session, hbm_only, *, expect_empty=False):
@@ -226,47 +189,8 @@ async def reset(session, hbm_only, *, expect_empty=False):
         await asyncio.sleep(.5)
 
 
-def percentile(values, p):
-    x = (len(values)-1) * p
-    lo = int(x)
-    return values[lo] + (values[math.ceil(x)]-values[lo]) * (x-lo)
-
-
-def add_timing_summary(result, rows):
-    result["total_tok_s"] = result["input_tok_s"] + result["output_tok_s"]
-    for name in ("client_ttft", *SERVER_TIMES):
-        values = sorted(v for row in rows if (v := row[name + "_ms"]) is not None)
-        result[name + "_count"] = len(values)
-        if len(values) != len(rows):
-            print(f"WARNING: {name} available for {len(values)}/{len(rows)} requests. "
-                  "Check --enable-metrics and /generate meta_info.", flush=True)
-        result[name + "_mean_ms"] = statistics.mean(values) if values else None
-        result[name + "_std_ms"] = statistics.pstdev(values) if values else None
-        for p in (50, 90, 95, 99):
-            result[f"{name}_p{p}_ms"] = percentile(values, p/100) if values else None
-    print("  Mean (ms):", " ".join(
-        f"{key[:-8]}={value:.3f}" if value is not None else f"{key[:-8]}=N/A"
-        for key, value in result.items() if key.endswith("_mean_ms") and key != "ttft_mean_ms"))
-
-
-def summarize(spec, rows, elapsed):
-    n, c, source, r, plan = spec
-    lengths = [k for k, _ in plan]
-    times = sorted(row["ttft_ms"] for row in rows)
-    rate = len(rows)/elapsed
-    return dict(input_len=n, concurrency=c, source=source, target_ratio=r,
-                prefix_tokens=statistics.mean(lengths), prefix_min=min(lengths), prefix_max=max(lengths),
-                planned_ratio=sum(lengths)/(n*len(rows)), batches=math.ceil(len(rows)/c),
-                requests=len(rows), last_batch=len(rows) % c or c, measured_s=elapsed,
-                **{name+"_ratio": sum(row[name] for row in rows)/(n*len(rows))
-                   for name in ("hbm", "dram", "storage", "miss")},
-                ttft_mean_ms=statistics.mean(times),
-                **{f"ttft_p{p}_ms": percentile(times, p/100) for p in [50, 90, 99]},
-                req_s=rate, input_tok_s=n*rate, output_tok_s=rate,
-                uncached_input_tok_s=sum(row["miss"] for row in rows)/elapsed)
-
-
-async def measure(session, a, spec, raw, prefixes):
+async def measure(session, a, spec, raw, prefixes, engine, tokenizer):
+    native_outputs = []
     n, c, source, r, plan = spec
     count = len(plan)
     planned = sum(k for k, _ in plan)/(n*count)
@@ -280,14 +204,15 @@ async def measure(session, a, spec, raw, prefixes):
             serial = 2*(j+a.warmup_batches*c) + int(source == "dram")
             seed = f"{a.seed}/{c}" if a.lmcache_dram_only else a.seed
             suffix = tokens(f"{seed}/{n}/{source}/{j}", n-group[0], serial)
-            bodies.append(payload(prefixes.get(group, []) + suffix, True))
+            bodies.append(prefixes.get(group, []) + suffix)
         if source == "dram":
             evict_start = time.perf_counter()
             await reset(session, not a.lmcache_dram_only)
             evict_s += time.perf_counter() - evict_start
         start = time.perf_counter()
-        batch = await asyncio.gather(*(request(session, b, n, True, a.server_timing) for b in bodies))
+        outputs = await asyncio.gather(*(generate(engine, a, b) for b in bodies))
         seconds = time.perf_counter()-start
+        batch = [counters(out) for out in outputs]
         bad = []
         for j, ((k, slot), row) in enumerate(zip(groups, batch), i):
             if a.lmcache_dram_only:
@@ -310,11 +235,25 @@ async def measure(session, a, spec, raw, prefixes):
         if i >= 0:
             elapsed += seconds
             rows.extend(batch)
+            native_outputs.extend(outputs)
             if len(rows) % (10*c) == 0:
                 print(f"  {len(rows)}/{count}", flush=True)
-    result = summarize(spec, rows, elapsed)
-    if a.server_timing:
-        add_timing_summary(result, rows)
+    inputs = [engine.DatasetRow(prompt=None, prompt_len=o.prompt_len, output_len=1)
+              for o in native_outputs]
+    metrics, _ = engine.calculate_metrics(inputs, native_outputs, elapsed, tokenizer, "sglang")
+    if metrics.completed != count:
+        raise RuntimeError("Incomplete native benchmark")
+    lengths = [k for k, _ in plan]
+    result = dict(model=a.model, input_len=n, concurrency=c, source=source,
+                  target_ratio=r, planned_ratio=planned, requests=count, measured_s=elapsed,
+                  batches=math.ceil(count/c), last_batch=count % c or c,
+                  prefix_tokens=sum(lengths)/count, prefix_min=min(lengths), prefix_max=max(lengths),
+                  **{key+"_ratio": sum(row[key] for row in rows)/(n*count)
+                     for key in ("hbm", "dram", "storage", "miss")})
+    # Keep official names, distinguishing achieved concurrency from the client limit.
+    native = asdict(metrics)
+    native["native_concurrency"] = native.pop("concurrency")
+    result.update({k: v.item() if hasattr(v, "item") else v for k, v in native.items()})
     result["evict_s"] = evict_s
     return result
 
@@ -336,8 +275,17 @@ async def run(a):
             a.seed = f"{a.seed}/{secrets.token_hex(16)}"
         a.backend = "lmcache" if lmcache else "hicache"
         print("Cache backend:", a.backend)
-        if a.server_timing and info.get("enable_metrics") is False:
-            raise ValueError("Restart SGLang with --enable-metrics to collect server timing")
+        a.model = info["served_model_name"]
+        for key in ("OPENAI_API_KEY", "API_KEY"):
+            os.environ.pop(key, None)
+        # get_tokenizer uses trust_remote_code. Only load a local, user-selected directory.
+        if not a.tokenizer and a.model not in {"DeepSeek-V4.1-Flash", "GLM-5.3-Flash"}:
+            raise ValueError("Unknown model. Specify --tokenizer /trusted/local/directory")
+        a.tokenizer = a.tokenizer or os.getenv("MODEL_PATH") or "/home/models/" + a.model
+        if not Path(a.tokenizer).is_dir():
+            raise ValueError("Pass --tokenizer /local/model/directory")
+        engine = native_engine()
+        tokenizer = engine.get_tokenizer(a.tokenizer)
         page = int(info.get("page_size") or 0)
         if a.align is None:
             a.align = page
@@ -359,7 +307,8 @@ async def run(a):
         out.mkdir(parents=True)
         print("Results:", out, flush=True)
         config = {key: val for key, val in vars(a).items() if key not in ("base_url", "output_dir")}
-        config["workload"] = "reused_prefix_groups_v1"
+        config["sglang_client_version"] = "1.0.0"
+        config["workload"] = "sglang_native_v1"
         config["server"] = {key: info.get(key) for key in ("served_model_name", "version", "tp_size",
                             "max_running_requests", "max_total_num_tokens", "max_req_input_len", "page_size",
                             "hicache_size", "hicache_write_policy", "hicache_io_backend", "hicache_mem_layout",
@@ -380,9 +329,9 @@ async def run(a):
                     if prefixes:
                         print(f"Priming {len(prefixes)} prefixes for {n} C={c}", flush=True)
                         prime_start = time.perf_counter()
-                        await prime(session, prefixes, c)
+                        await prime(engine, a, prefixes, c)
                         prime_s = time.perf_counter() - prime_start
-                result = await measure(session, a, spec, raw, prefixes)
+                result = await measure(session, a, spec, raw, prefixes, engine, tokenizer)
                 result.update(backend=a.backend, primed_groups=0 if reuse else len(prefixes), reused_hbm_plan=reuse,
                               prime_s=prime_s)
                 previous = (n, c, source, r)
@@ -393,8 +342,8 @@ async def run(a):
                 writer.writerow(result)
                 csvfile.flush()
                 (out/"summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
-                print("  mean={ttft_mean_ms:.2f} ms P50={ttft_p50_ms:.2f} ms "
-                      "{req_s:.3f} req/s {input_tok_s:.1f} input tok/s "
+                print("  mean={mean_ttft_ms:.2f} ms P50={median_ttft_ms:.2f} ms "
+                      "{request_throughput:.3f} req/s {input_throughput:.1f} input tok/s "
                       "HBM={hbm_ratio:.2%} DRAM={dram_ratio:.2%}".format(**result), flush=True)
         print(f"Completed {len(results)}/{len(plan)} in {time.perf_counter()-started:.1f}s  {out/'summary.csv'}", flush=True)
         return results

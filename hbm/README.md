@@ -1,6 +1,6 @@
 # 驱逐 HBM 后验证 HiCache 回读
 
-这是本仓的实验性扩展，默认关闭。仅针对 SGLang v1.0.0、GLM-5.3-Flash、单机 TP、DP=PP=1、统一 FULL + Mamba 缓存和本地 write_through HiCache。未在 H20 上实测。接口会影响整个实例的可驱逐前缀，不能指定某一条请求。请在独占测试节点使用。
+这是本仓的实验性扩展，默认关闭。仅针对 SGLang v1.0.0、GLM-5.3-Flash 与 DeepSeek-V4.1-Flash、单机 TP、DP=PP=1、统一 FULL + Mamba 或 FULL + 滑动窗口缓存和本地 write_through HiCache。未在 H20 上实测。接口会影响整个实例的可驱逐前缀，不能指定某一条请求。请在独占测试节点使用。
 
 ## 接口实现
 
@@ -8,7 +8,7 @@
 
 1. `entrypoints/http_server.py` 注册 POST 路由，`utils/auth_levels.json` 沿用原生 /flush_cache 的 admin_optional 策略，默认免密。
 2. `managers/io_struct.py` 定义请求和响应，`managers/tokenizer_control_mixin.py` 将命令转发至调度器，`managers/scheduler.py` 注册处理函数。
-3. `managers/hbm_control.py` 汇总各 TP rank 的空闲状态和缓存计数。只有全部空闲、没有受保护条目且计数一致才调用原生 `cache.evict(EvictParams(...))`，同时请求回收设备上的 KV token 与关联 Mamba 状态。
+3. `managers/hbm_control.py` 汇总各 TP rank 的空闲状态和缓存计数。只有全部空闲、没有受保护条目且计数一致才调用原生 `cache.evict(EvictParams(...))`，同时请求回收设备上的 KV token 与关联 Mamba 状态或滑动窗口条目。
 4. `mem_cache/unified_radix_cache.py` 在本次操作期间统计丢弃的未备份 token。驱逐后再次比对各 rank、设备残留量、主机池空闲量。接口不会调用 `/flush_cache`。已执行的驱逐无法回滚，仍需用探针验证回读。
 
 ## 方式一 · 直接给容器内 SGLang 源码打补丁
@@ -31,13 +31,13 @@ bash patch_hbm.sh
 
 ## 验证回读
 
-在服务就绪后运行 `bash run_benchmark.sh --check`。默认免密，仅在可信独占实例使用。已主动配置鉴权的服务仍会校验凭据。
+在服务就绪后运行 `bash run_benchmark_native.sh --check`。默认免密，仅在可信独占实例使用。已主动配置鉴权的服务仍会校验凭据。
 
 脚本预热 4096 tokens，立即复用，调用一次管理接口，再换后缀回读。最后一条请求应显示 `prompt=4352 HBM=0 DRAM=4096 storage=0` 并输出 PASS。这里的 94.12% 用于验证路径。无需发送 `--evict` 的长请求。不能仅凭 HTTP 200 判断 DRAM 命中。
 
 ## 判断本轮是否有效
 
-调度器检查各 TP rank 的空闲状态和计数，调用原生 evict 回收 GPU KV 及关联的 Mamba 状态，索引随缓存管理。它不会主动重置主机池，也不会释放模型权重或将预分配的显存交还给驱动。用返回计数和请求的 cached_tokens_details 验证，nvidia-smi 占用可能不变。
+调度器检查各 TP rank 的空闲状态和计数，调用原生 evict 回收 GPU KV 及关联的 Mamba 状态或滑动窗口条目，索引随缓存管理。它不会主动重置主机池，也不会释放模型权重或将预分配的显存交还给驱动。用返回计数和请求的 cached_tokens_details 验证，nvidia-smi 占用可能不变。
 
 | HTTP | 处理方式 |
 | --- | --- |

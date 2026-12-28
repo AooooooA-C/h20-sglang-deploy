@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 启动本机 LMCache 内存缓存进程和 SGLang 服务，退出时清理本次启动的进程。
 set -euo pipefail
+source "$(dirname "$0")/model_args.sh"
 mode=foreground
 case ${1:-} in
     --verify|--background|--dry-run) mode=$1; shift ;;
@@ -9,7 +10,7 @@ if [[ $# -gt 1 || ${1:-} == -* ]]; then
     echo "Usage: bash $0 [--verify|--background|--dry-run] [model_path]" >&2
     exit 2
 fi
-model=${1:-${MODEL_PATH:-/home/models/GLM-5.3-Flash}}
+model=${1:-${MODEL_PATH:-/home/models/$served}}
 host=${HOST:-127.0.0.1}
 port=${PORT:-10010}
 mp=${LMCACHE_PORT:-5556}
@@ -20,15 +21,15 @@ done
 [[ $mp != "$http" && $port != "$mp" && $port != "$http" ]] || exit 2
 venv=${LMCACHE_VENV:-/opt/sglang100-lmcache059}
 logdir=${LOG_PATH:-$PWD/logs}
-log=${LMC_RUN_LOG:-$logdir/glm53_lmcache_$(date +%Y%m%d_%H%M%S)_$$.log}
+log=${LMC_RUN_LOG:-$logdir/${tag}_lmcache_$(date +%Y%m%d_%H%M%S)_$$.log}
 cfg=${log%.log}.yaml
 daemon=(lmcache server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
         --chunk-size 256 --l1-size-gb 953.67431640625 --eviction-policy LRU)
-engine=(sglang serve --model-path "$model" --served-model-name GLM-5.3-Flash --trust-remote-code
+engine=(sglang serve --model-path "$model" --served-model-name "$served" --trust-remote-code
         --host "$host" --port "$port" --tp-size 8 --context-length 69632
         --max-total-tokens "${MAX_TOTAL_TOKENS:-589824}" --max-running-requests "${MAX_RUNNING_REQUESTS:-8}"
         --chunked-prefill-size 4096 --mem-fraction-static 0.80
-        --dsa-prefill-backend tilelang --dsa-decode-backend tilelang
+        "${attention[@]}"
         --enable-lmcache --lmcache-config-file "$cfg"
         --disable-prefill-cuda-graph --disable-decode-cuda-graph --enable-metrics --log-level info)
 if [[ $mode != --verify ]]; then
@@ -53,7 +54,7 @@ site=$("$venv/bin/python3" -c 'import sysconfig;print(sysconfig.get_path("pureli
 export PYTHONPATH="$site${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 python3 - "$mode" "$model" "$host" "$port" "$mp" "$http" <<'PY'
-import json, socket, sys
+import json, os, socket, sys
 from pathlib import Path
 from importlib.metadata import version
 import torch
@@ -68,8 +69,8 @@ if torch.cuda.device_count() != 8:
     sys.exit('Expected 8 GPUs')
 if sys.argv[1] != '--verify':
     root = Path(sys.argv[2])
-    if json.loads((root/'config.json').read_text()).get('model_type') != 'glm5_next' or not any(root.glob('*.safetensors')):
-        sys.exit('Check GLM-5.3-Flash weights')
+    if json.loads((root/'config.json').read_text()).get('model_type') != os.environ["EXPECTED_MODEL_TYPE"] or not any(root.glob('*.safetensors')):
+        sys.exit('Check MODEL and weights')
     for addr, port in zip([sys.argv[3], '127.0.0.1', '127.0.0.1'], sys.argv[4:]):
         with socket.socket() as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 在单机 8 卡上启动 GLM-5.3-Flash 的 HiCache 基线服务，按次保存日志。
+# 在单机 8 卡上启动 GLM 或 DeepSeek 的 HiCache 基线服务，按次保存日志。
 set -euo pipefail
+source "$(dirname "$0")/model_args.sh"
 
 background=0
 if [[ ${1:-} == --background ]]; then
@@ -8,10 +9,10 @@ if [[ ${1:-} == --background ]]; then
     shift
 fi
 if [[ $# -gt 1 || ${1:-} == --* ]]; then
-    echo "Usage: bash $0 [--background] [/path/to/GLM-5.3-Flash]" >&2
+    echo "Usage: bash $0 [--background] [/path/to/model]" >&2
     exit 1
 fi
-MODEL_PATH="${1:-${MODEL_PATH:-/home/models/GLM-5.3-Flash}}"
+MODEL_PATH="${1:-${MODEL_PATH:-/home/models/$served}}"
 LOG_PATH="${LOG_PATH:-$PWD/logs}"
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 PORT="${PORT:-10010}"
@@ -26,7 +27,7 @@ if (( MAX_TOTAL_TOKENS < MAX_RUNNING_REQUESTS * 65537 )); then
 fi
 args=(
     --model-path "$MODEL_PATH"
-    --served-model-name GLM-5.3-Flash
+    --served-model-name "$served"
     --trust-remote-code
     --host "${HOST:-127.0.0.1}" --port "$PORT"
     --tp-size 8
@@ -35,8 +36,7 @@ args=(
     --max-running-requests "$MAX_RUNNING_REQUESTS"
     --chunked-prefill-size 4096
     --mem-fraction-static 0.80
-    --dsa-prefill-backend tilelang
-    --dsa-decode-backend tilelang
+    "${attention[@]}"
     --enable-hierarchical-cache
     --hicache-size 128
     --hicache-write-policy write_through
@@ -52,7 +52,7 @@ echo
 if [[ ${DRY_RUN:-0} == 1 ]]; then exit 0; fi
 
 mkdir -p "$LOG_PATH"
-LOG_FILE="${GLM_RUN_LOG:-$LOG_PATH/glm53_hicache_$(date +%Y%m%d_%H%M%S)_$$.log}"
+LOG_FILE="${GLM_RUN_LOG:-$LOG_PATH/${tag}_hicache_$(date +%Y%m%d_%H%M%S)_$$.log}"
 echo "Log: $LOG_FILE"
 if (( background )); then
     # Keep the launcher alive to record the server's final exit code.
@@ -74,14 +74,14 @@ ulimit -l unlimited || { echo "Cannot raise memlock; check container --ulimit me
 echo "memlock (KiB): $(ulimit -l)"
 nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv
 python3 - "$MODEL_PATH" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 from importlib.metadata import version
 import torch
 
 root = Path(sys.argv[1])
-if json.loads((root/'config.json').read_text()).get('model_type') != 'glm5_next':
-    sys.exit('Expected GLM-5.3-Flash (glm5_next). Check the model path.')
+if json.loads((root/'config.json').read_text()).get('model_type') != os.environ["EXPECTED_MODEL_TYPE"]:
+    sys.exit('Unexpected model type. Check MODEL and weights.')
 if not any(root.glob('*.safetensors')):
     sys.exit('No safetensors found')
 for index in root.glob('*.safetensors.index.json'):

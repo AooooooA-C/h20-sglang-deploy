@@ -9,7 +9,7 @@ host="${HOST:-127.0.0.1}"
 base="http://$host:$PORT"
 case "${1:-}" in
     --allow-flush|--check|--status) action="$1"; shift ;;
-    *) echo "Usage: bash run_benchmark.sh --status | --check | --allow-flush [--quick] [--repeat N | --num-prompts N] [benchmark options]" >&2
+    *) echo "Usage: bash run_benchmark_native.sh --status | --check | --allow-flush [--quick] [--repeat N | --num-prompts N] [benchmark options]" >&2
        echo "Only --status leaves caches alone. For DRAM-only LMCache add --lmcache-dram-only after --quick or --allow-flush." >&2
        exit 2 ;;
 esac
@@ -42,12 +42,12 @@ for k in ("served_model_name","tp_size","enable_lmcache","enable_hierarchical_ca
 if [[ "$action" == --status ]]; then
     shopt -s nullglob
     latest=""
-    for log in "${LOG_PATH:-logs}"/glm53_{hicache,lmcache}_*.log; do
+    for log in "${LOG_PATH:-logs}"/{glm53,dsv41}_{hicache,lmcache}_*.log; do
         if [[ -z "$latest" || "$log" -nt "$latest" ]]; then latest="$log"; fi
     done
     if [[ -n "$latest" ]]; then
         echo "Latest log: $latest"
-        awk '/SERVER_PID=/ || (/TP0 PID/ && /Mamba Cache is allocated|KV Cache is allocated|hierarchical KV host pool|host memory for DSA indexer|host memory for hierarchical Mamba cache/)' "$latest"
+        awk '/SERVER_PID=/ || (/TP0([ ,]|$)/ && /Mamba Cache is allocated|KV Cache is allocated|hierarchical KV host pool|host memory for DSA indexer|host memory for hierarchical Mamba cache/)' "$latest"
     fi
     exit 0
 fi
@@ -55,4 +55,5 @@ if [[ "$action" == --check ]]; then
     exec python3 check_hicache_hits.py "$base" --flush-hbm
 fi
 python3 -c 'import aiohttp' || { echo "Install aiohttp: python3 -m pip install aiohttp" >&2; exit 1; }
-exec python3 benchmark_prefix_cache.py --allow-flush "$@" --base-url "$base"
+unset OPENAI_API_KEY API_KEY
+exec python3 benchmark_native.py --allow-flush "$@" --base-url "$base"
