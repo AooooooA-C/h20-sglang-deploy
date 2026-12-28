@@ -71,6 +71,29 @@ if data.count(old) != 1:
 p.write_bytes(data.replace(old, new))
 PY
 }
+# Upgrade only the exact GLM-only module previously shipped on main.
+if [[ -f "$module" && "$(sha256sum "$module" | cut -d' ' -f1)" == "d323e0e5dc76cfccd9a4f32401ee6ab7338e4085a406e178189dcee9a80b1e50" ]]; then
+    if [[ "$action" != apply ]]; then
+        echo "GLM-only module detected. Run bash patch_hbm.sh before check/revert." >&2
+        exit 1
+    fi
+    if ! git apply --check -R --exclude="$module" "$patch" 2>/dev/null; then
+        legacy_patch | git apply --check -R --exclude="$module" -
+        set_hbm_policy admin_force admin_optional
+    fi
+    backup=$(mktemp)
+    cp "$module" "$backup"
+    cp "$dir/hbm/hbm_control.py" "$module"
+    if ! verify_install; then
+        cp "$backup" "$module"
+        rm -f "$backup"
+        exit 1
+    fi
+    rm -f "$backup"
+    echo "Updated HBM module for window pools."
+    exit 0
+fi
+
 if [[ -f "$module" ]] && legacy_patch | git apply -R --check - 2>/dev/null; then
     echo "Previous HBM patch detected. Run apply to upgrade."
     [[ "$action" != check ]] || exit 0
@@ -115,4 +138,4 @@ else
     git apply --check "$patch" || true
     exit 1
 fi
-echo "Next: bash start_glm53_hicache.sh --background"
+echo "Next: MODEL=glm or MODEL=deepseek followed by bash start_hicache.sh --background"

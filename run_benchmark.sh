@@ -34,6 +34,15 @@ fi
 curl --noproxy '*' -fsS "$base/server_info" | python3 -c '
 import json,sys
 info = json.load(sys.stdin)
+import os
+expected = os.getenv("BENCH_EXPECT_MODEL")
+actual = info.get("served_model_name")
+if expected and actual != expected:
+    sys.exit(f"Expected {expected}, got {actual}")
+backend = os.getenv("BENCH_EXPECT_BACKEND")
+if backend and (bool(info.get("enable_lmcache")) != (backend == "lmcache")
+                or bool(info.get("enable_hierarchical_cache")) != (backend == "hicache")):
+    sys.exit(f"Expected backend {backend}. Check the current service.")
 for k in ("served_model_name","tp_size","enable_lmcache","enable_hierarchical_cache","hicache_size",
           "hicache_write_policy","hicache_io_backend","hicache_mem_layout","max_running_requests",
           "max_total_num_tokens","page_size","mamba_radix_cache_strategy","mamba_track_interval"):
@@ -42,7 +51,8 @@ for k in ("served_model_name","tp_size","enable_lmcache","enable_hierarchical_ca
 if [[ "$action" == --status ]]; then
     shopt -s nullglob
     latest=""
-    for log in "${LOG_PATH:-logs}"/glm53_{hicache,lmcache}_*.log; do
+    for log in "${LOG_PATH:-logs}"/{glm53,dsv41}_{hicache,lmcache}_*.log; do
+        if [[ ${BENCH_EXPECT_MODEL:-} == DeepSeek-V4.1-Flash && ${log##*/} != dsv41_${BENCH_EXPECT_BACKEND}_* ]]; then continue; fi
         if [[ -z "$latest" || "$log" -nt "$latest" ]]; then latest="$log"; fi
     done
     if [[ -n "$latest" ]]; then

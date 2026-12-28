@@ -50,6 +50,18 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.step()[0],409)
         self.cache.evict.assert_not_called()
 
+    def test_window_eviction(self):
+        c = self.cache
+        c._window_sub_pools_by_slot.return_value = {1: "swa", 2: "index"}
+        c.window_evictable_size.side_effect = [256, 512, 0, 0]
+        c.window_protected_size.return_value = 0
+        def evict(params):
+            self.assertEqual(params.window_num_tokens, {"swa": 256, "index": 512})
+            self.assertEqual(params.mamba_num, 0)
+            c.full_evictable_size.return_value = 0
+        c.evict.side_effect = evict
+        self.assertEqual(_step(self.scheduler, lambda x: [x]*8, NS, None)[0], 200)
+
     def test_incomplete(self):
         self.cache.evict.side_effect = None
         self.assertEqual(self.step()[0],422)

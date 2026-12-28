@@ -1,4 +1,6 @@
-# 单机 8 × H20-3e 部署 GLM-5.3-Flash
+# 单机 8 × H20-3e 部署 GLM-5.3-Flash 与 DeepSeek-V4.1-Flash
+
+**DeepSeek 用户**请看 [DeepSeek 两套缓存测试](DEEPSEEK.md)。下面的命令以 GLM 为例。
 
 SGLang v1.0.0，默认允许同时运行 **8 条请求**。HiCache 每卡主机缓存预算 128 GB。对比 **LMCache** 时复用第 1 步的容器，直接跳到 [LMCache 启动与验证](#lmcache-启动与验证)，无需 HiCache 补丁。
 

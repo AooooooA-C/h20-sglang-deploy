@@ -1,6 +1,6 @@
 # 驱逐 HBM 后验证 HiCache 回读
 
-这是本仓的实验性扩展，默认关闭。仅针对 SGLang v1.0.0、GLM-5.3-Flash、单机 TP、DP=PP=1、统一 FULL + Mamba 缓存和本地 write_through HiCache。未在 H20 上实测。接口会影响整个实例的可驱逐前缀，不能指定某一条请求。请在独占测试节点使用。
+这是本仓的实验性扩展，默认关闭。仅针对 SGLang v1.0.0、GLM-5.3-Flash 与 DeepSeek-V4.1-Flash、单机 TP、DP=PP=1、统一 FULL + Mamba 或 FULL + 滑动窗口缓存和本地 write_through HiCache。未在 H20 上实测。接口会影响整个实例的可驱逐前缀，不能指定某一条请求。请在独占测试节点使用。
 
 ## 接口实现
 
@@ -8,7 +8,7 @@
 
 1. `entrypoints/http_server.py` 注册 POST 路由，`utils/auth_levels.json` 沿用原生 /flush_cache 的 admin_optional 策略，默认免密。
 2. `managers/io_struct.py` 定义请求和响应，`managers/tokenizer_control_mixin.py` 将命令转发至调度器，`managers/scheduler.py` 注册处理函数。
-3. `managers/hbm_control.py` 汇总各 TP rank 的空闲状态和缓存计数。只有全部空闲、没有受保护条目且计数一致才调用原生 `cache.evict(EvictParams(...))`，同时请求回收设备上的 KV token 与关联 Mamba 状态。
+3. `managers/hbm_control.py` 汇总各 TP rank 的空闲状态和缓存计数。只有全部空闲、没有受保护条目且计数一致才调用原生 `cache.evict(EvictParams(...))`，同时请求回收设备上的 KV token 与关联 Mamba 状态或滑动窗口条目。
 4. `mem_cache/unified_radix_cache.py` 在本次操作期间统计丢弃的未备份 token。驱逐后再次比对各 rank、设备残留量、主机池空闲量。接口不会调用 `/flush_cache`。已执行的驱逐无法回滚，仍需用探针验证回读。
 
 ## 方式一 · 直接给容器内 SGLang 源码打补丁

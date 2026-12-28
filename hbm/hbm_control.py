@@ -1,17 +1,22 @@
-"""Scheduler-side HBM eviction for SGLang 1.0.0 GLM HiCache, one DP/PP group."""
+"""Scheduler-side HBM eviction for SGLang 1.0.0 GLM / DeepSeek HiCache, one DP/PP group."""
 import logging
 
 log = logging.getLogger(__name__)
 
 
 def _snapshot(cache, state_pool):
+    windows = list(cache._window_sub_pools_by_slot().values()) if state_pool is None else []
+    if state_pool is None and not windows:
+        raise ValueError("Missing window pools")
     return {
+        "windows": {name: int(cache.window_evictable_size(name)) for name in windows},
+        "protected_windows": sum(int(cache.window_protected_size(name)) for name in windows),
         "device_tokens": int(cache.full_evictable_size()),
-        "device_states": int(cache.mamba_evictable_size()),
+        "device_states": int(cache.mamba_evictable_size()) if state_pool is not None else 0,
         "protected_tokens": int(cache.full_protected_size()),
-        "protected_states": int(cache.mamba_protected_size()),
+        "protected_states": int(cache.mamba_protected_size()) if state_pool is not None else 0,
         "host_free_tokens": int(cache.cache_controller.mem_pool_host.available_size()),
-        "host_free_states": int(state_pool.available_size()),
+        "host_free_states": int(state_pool.available_size()) if state_pool is not None else 0,
     }
 
 
@@ -23,9 +28,9 @@ def _step(scheduler, gather, params_cls, state_name):
         if not scheduler.is_fully_idle() or scheduler.flush_wrapper._pending is not None:
             local = (409, "busy", {})
         else:
-            state_pool = cache.host_pool_group.get_pool(state_name)
+            state_pool = cache.host_pool_group.get_pool(state_name) if state_name is not None else None
             before = _snapshot(cache, state_pool)
-            if before["protected_tokens"] or before["protected_states"]:
+            if before["protected_tokens"] or before["protected_states"] or before["protected_windows"]:
                 local = (409, "protected", before)
             else:
                 local = (200, "ready", before)
@@ -44,9 +49,10 @@ def _step(scheduler, gather, params_cls, state_name):
         # Do not reset the radix tree, allocator, or host pools.
         cache._hbm_probe_dropped = 0
         try:
-            if before["device_tokens"] or before["device_states"]:
+            if before["device_tokens"] or before["device_states"] or any(before["windows"].values()):
                 cache.evict(params_cls(num_tokens=before["device_tokens"],
-                                       mamba_num=before["device_states"]))
+                                       mamba_num=before["device_states"],
+                                       window_num_tokens=before["windows"]))
             dropped = cache._hbm_probe_dropped
         finally:
             del cache._hbm_probe_dropped
@@ -63,7 +69,7 @@ def _step(scheduler, gather, params_cls, state_name):
         return 500, dict(report, reason="rank_mismatch_or_eviction_error")
     if any(after[k] != before[k] for k in ("host_free_tokens", "host_free_states")):
         return 500, dict(report, reason="host_pool_changed")
-    if dropped or any(after[k] for k in ("device_tokens", "device_states",
+    if dropped or any(after["windows"].values()) or after["protected_windows"] or any(after[k] for k in ("device_tokens", "device_states",
                                          "protected_tokens", "protected_states")):
         return 422, dict(report, reason="unbacked_or_remaining_entries")
     return 200, dict(report, reason="evicted" if before["device_tokens"] or
@@ -91,7 +97,7 @@ def handle(scheduler):
         dist.all_gather_object(items, value, group=group)
         return items
 
-    # Only local, static, cache-mode write-through GLM-style FULL+MAMBA.
+    # Only local, static, cache-mode write-through FULL with either Mamba or sliding windows.
     if (parallel.pp_size != 1 or parallel.num_dp_ranks != 1
             or scheduler.disaggregation_mode != DisaggregationMode.NULL
             or not scheduler.enable_hierarchical_cache
@@ -99,9 +105,9 @@ def handle(scheduler):
             or cache.disable or cache.linker is not None or cache.enable_storage
             or cache.host_memory_mode != "cache" or cache.cache_controller is None
             or cache.cache_controller.write_policy != "write_through"
-            or not cache.is_mamba_enabled or cache.supports_swa()
+            or bool(cache.is_mamba_enabled) == bool(cache.supports_swa())
             or cache.host_pool_group is None):
         status, report = 400, {"reason": "unsupported_cache_or_topology"}
     else:
-        status, report = _step(scheduler, gather, EvictParams, PoolName.MAMBA)
+        status, report = _step(scheduler, gather, EvictParams, PoolName.MAMBA if cache.is_mamba_enabled else None)
     return FlushHbmReqOutput(status=status, payload=json.dumps(report))

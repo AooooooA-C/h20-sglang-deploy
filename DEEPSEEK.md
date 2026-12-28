@@ -1,0 +1,56 @@
+# DeepSeek-V4.1-Flash 缓存对比
+
+在已有 SGLang 1.0.0 容器内进入仓库根目录。先停止 GLM 推理和旧 MP，确认 GPU、主机内存及端口已释放。测试会清理实例缓存，仅用于独占节点。已安装 LMCache 0.5.9 时无需重复安装，否则先按 [README](README.md) 完成安装。
+
+默认目录为 `/home/models/DeepSeek-V4.1-Flash`。若不同，先设置 `export MODEL_PATH=/实际权重目录`。检查 [官方权重配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json) 中的 `deepseek_v41`，使用 [SGLang 的 dsv4 后端](https://github.com/sgl-project/sglang/blob/v1.0.0/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx)。本组 H20 参数待实机验证。
+
+| 对照项 | HiCache | LMCache |
+|---|---|---|
+| 并行与容量 | TP8，上下文 69632，总 token 上限 589824 | 同左 |
+| 调度 | 最大并发 8，Prefill 分块 4096，静态显存比例 0.80 | 同左 |
+| CUDA Graph | Prefill 和 Decode 均关闭 | 同左 |
+| 主机缓存 | 每 rank 128 GB，write_through，kernel，page_first | 独立 MP 共享 1024 GB，chunk 256，LRU，仅本机 DRAM |
+
+## 1. HiCache
+
+停服后安装或升级滑动窗口驱逐补丁。之前装过 GLM 版也需要执行。
+
+```bash
+bash patch_hbm.sh
+bash start_dsv41_hicache.sh --background
+```
+
+在 `logs/dsv41_hicache_*.log` 确认推理服务就绪，再检查命中并跑 18 组。
+
+```bash
+bash run_dsv41.sh hicache --allow-flush
+```
+
+完成后对本次日志中的 SERVER_PID 执行 `kill -TERM`，等待推理进程退出，确认显存和主机内存释放。
+
+## 2. LMCache
+
+先启动独立 MP，再启动推理服务。若只重试推理服务且 MP 正常，跳过第一行。
+
+```bash
+bash start_lmcache.sh --background
+bash start_dsv41_lmcache.sh --background
+```
+
+查看 `logs/dsv41_lmcache_*.log` 和 `logs/lmcache_mp_*.log`。确认服务就绪且 MP 扩容完成后执行。脚本使用 `--lmcache-dram-only`，禁止在配置了磁盘或远端存储时使用。
+
+```bash
+bash run_dsv41.sh lmcache --allow-flush
+```
+
+测完先停止 SERVER_PID，待退出后按需停止 LMCACHE_PID。
+
+## 3. 比较结果
+
+两次测试均使用原有 `run_benchmark_timing.sh`。每种方案测试 4096、32768、65536 输入，输出 1 token，客户端并发 1 和 8，分别验证 Cold 0%、HBM 90%、DRAM 90%。每场景预热 1 批、正式 5 批。实际前缀按服务页大小对齐。若命中探针失败，保留探针输出和服务日志，先排查缓存路径。
+
+```bash
+python3 compare_dsv41.py
+```
+
+默认读取 `results/dsv41/{hicache,lmcache}/` 中各自最新的结果目录，缺组或命中不符会报错。也可依次指定两个目录。核对打印的测试路径，输出 `results/dsv41/comparison.csv`。以 HiCache 为基准，TTFT 降幅和输入吞吐增幅为正表示 LMCache 更优。先比较 Cold，再比较 HBM 和 DRAM，结合 Prefill 与排队耗时定位差距。
