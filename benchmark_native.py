@@ -189,16 +189,62 @@ async def reset(session, hbm_only, *, expect_empty=False):
         await asyncio.sleep(.5)
 
 
-async def measure(session, a, spec, raw, prefixes, engine, tokenizer):
+async def clear_tiers(session, lmcache):
+    await reset(session, False)
+    if lmcache:
+        # /flush_cache resets SGLang's local tree but not the standalone MP daemon.
+        path = "/hicache/storage-backend/clear"
+        key = os.getenv("SGLANG_ADMIN_API_KEY")
+        headers = {"Authorization": "Bearer " + key} if key else {}
+        async with session.post(path, headers=headers, allow_redirects=False) as resp:
+            body = await resp.text()
+            if resp.status != 200 or not body.startswith("Hierarchical cache storage backend cleared."):
+                raise RuntimeError(f"{path} HTTP {resp.status}: {body[:300]}")
+
+
+def priming_policy(spec, warmups, capacity, page):
+    """Budget unique prefixes, retained input pages and one live output batch."""
+    n, c, source, _, groups = spec
+    if source == "cold":
+        return "none", 0
+    prefix_tokens = sum(k for k, _ in set(groups))
+    # Priming may itself need an extra page per concurrent request.
+    need = prefix_tokens + c * page
+    if source == "hbm":
+        padded = ((n + page - 1) // page) * page
+        need += sum(padded - k for k, _ in groups)
+        need += warmups * sum(padded - k for k, _ in groups[:c])
+    # DRAM evicts device pages before every wave, so suffixes do not accumulate.
+    return ("per_batch" if need > capacity else "shared"), need
+
+
+async def measure(session, a, spec, raw, prefixes, strategy, reuse, engine, tokenizer):
     native_outputs = []
     n, c, source, r, plan = spec
     count = len(plan)
     planned = sum(k for k, _ in plan)/(n*count)
     print(f"input={n} C={c} {source} requests={count} target={r:.2%} aligned={planned:.4%}", flush=True)
     rows, elapsed, evict_s = [], 0., 0.
+    prime_s, primed_groups, reset_s = 0., 0, 0.
+    async def prepare(selected):
+        nonlocal prime_s, primed_groups
+        started = time.perf_counter()
+        await prime(engine, a, selected, c)
+        prime_s += time.perf_counter() - started
+        primed_groups += len(selected)
+
+    if strategy == "shared" and not reuse:
+        await prepare(prefixes)
     for i in range(-a.warmup_batches*c, count, c):
         # Warmups reuse the first full batch's plan but not its suffixes.
         groups = plan[:c] if i < 0 else plan[i:i+c]
+        if strategy == "per_batch":
+            # First wave already has a clean server from the preceding boundary.
+            if i != -a.warmup_batches*c:
+                started = time.perf_counter()
+                await clear_tiers(session, a.lmcache_dram_only)
+                reset_s += time.perf_counter() - started
+            await prepare({group: prefixes[group] for group in groups})
         bodies = []
         for j, group in enumerate(groups, i):
             serial = 2*(j+a.warmup_batches*c) + int(source == "dram")
@@ -254,7 +300,8 @@ async def measure(session, a, spec, raw, prefixes, engine, tokenizer):
     native = asdict(metrics)
     native["native_concurrency"] = native.pop("concurrency")
     result.update({k: v.item() if hasattr(v, "item") else v for k, v in native.items()})
-    result["evict_s"] = evict_s
+    result.update(evict_s=evict_s, prime_s=prime_s, primed_groups=primed_groups,
+                  batch_reset_s=reset_s, priming_strategy=strategy, reused_hbm_plan=reuse)
     return result
 
 
@@ -271,7 +318,7 @@ async def run(a):
         if lmcache != a.lmcache_dram_only:
             raise ValueError("Use --lmcache-dram-only only for LMCache with local DRAM and no other storage")
         if lmcache:
-            # The MP daemon survives /flush_cache. Isolate repeated benchmark runs.
+            # Also isolate runs in case an MP clear was acknowledged but not applied.
             a.seed = f"{a.seed}/{secrets.token_hex(16)}"
         a.backend = "lmcache" if lmcache else "hicache"
         print("Cache backend:", a.backend)
@@ -297,10 +344,10 @@ async def run(a):
                 raise ValueError(f"Insufficient context or GPU tokens for {n} x {c}. Check server limits.")
             if info.get("max_running_requests") and c > int(info["max_running_requests"]):
                 raise ValueError(f"Increase server --max-running-requests to at least {c}")
-            if source != "cold" and sum(k for k, _ in set(groups)) > int(info["max_total_num_tokens"]):
-                raise ValueError(f"Prefix groups exceed GPU capacity for {n} x {c}")
+        policies = [priming_policy(spec, a.warmup_batches, int(info["max_total_num_tokens"]),
+                                   page or a.align) for spec in plan]
         # Use the first case's reset to verify access before writing any results.
-        await reset(session, False)
+        await clear_tiers(session, lmcache)
         if not lmcache and any(spec[2] == "dram" for spec in plan):
             await reset(session, True, expect_empty=True)
         out = a.output_dir / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -308,7 +355,7 @@ async def run(a):
         print("Results:", out, flush=True)
         config = {key: val for key, val in vars(a).items() if key not in ("base_url", "output_dir")}
         config["sglang_client_version"] = "1.0.0"
-        config["workload"] = "sglang_native_v1"
+        config["workload"] = "sglang_native_v2"
         config["server"] = {key: info.get(key) for key in ("served_model_name", "version", "tp_size",
                             "max_running_requests", "max_total_num_tokens", "max_req_input_len", "page_size",
                             "hicache_size", "hicache_write_policy", "hicache_io_backend", "hicache_mem_layout",
@@ -319,32 +366,36 @@ async def run(a):
              (out/"summary.csv").open("w", newline="", encoding="utf-8") as csvfile:
             for index, spec in enumerate(plan, 1):
                 n, c, source, r, groups = spec
+                strategy, estimate = policies[index-1]
                 reuse = source == "dram" and previous == (n, c, "hbm", r)
-                if index > 1 and not reuse:
-                    await reset(session, False)
-                print(f"[{index}/{len(plan)}]", end=" ", flush=True)
-                prime_s = 0.
-                if not reuse:
-                    prefixes = make_prefixes(a, spec)
-                    if prefixes:
-                        print(f"Priming {len(prefixes)} prefixes for {n} C={c}", flush=True)
-                        prime_start = time.perf_counter()
-                        await prime(engine, a, prefixes, c)
-                        prime_s = time.perf_counter() - prime_start
-                result = await measure(session, a, spec, raw, prefixes, engine, tokenizer)
-                result.update(backend=a.backend, primed_groups=0 if reuse else len(prefixes), reused_hbm_plan=reuse,
-                              prime_s=prime_s)
-                previous = (n, c, source, r)
-                if not results:
-                    writer = csv.DictWriter(csvfile, fieldnames=list(result))
-                    writer.writeheader()
-                results.append(result)
-                writer.writerow(result)
-                csvfile.flush()
-                (out/"summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
-                print("  mean={mean_ttft_ms:.2f} ms P50={median_ttft_ms:.2f} ms "
-                      "{request_throughput:.3f} req/s {input_throughput:.1f} input tok/s "
-                      "HBM={hbm_ratio:.2%} DRAM={dram_ratio:.2%}".format(**result), flush=True)
+                keep_prefixes = False
+                try:
+                    print(f"[{index}/{len(plan)}] {source} priming={strategy} "
+                          f"shared_budget={estimate} capacity={info['max_total_num_tokens']}", flush=True)
+                    if not reuse:
+                        prefixes = make_prefixes(a, spec)
+                    result = await measure(session, a, spec, raw, prefixes, strategy, reuse, engine, tokenizer)
+                    result.update(backend=a.backend, shared_budget_tokens=estimate)
+                    if not results:
+                        writer = csv.DictWriter(csvfile, fieldnames=list(result))
+                        writer.writeheader()
+                    results.append(result)
+                    writer.writerow(result)
+                    csvfile.flush()
+                    (out/"summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+                    print("  mean={mean_ttft_ms:.2f} ms P50={median_ttft_ms:.2f} ms "
+                          "{request_throughput:.3f} req/s {input_throughput:.1f} input tok/s "
+                          "HBM={hbm_ratio:.2%} DRAM={dram_ratio:.2%}".format(**result), flush=True)
+                    # Per-batch HBM contains only the last wave's prefixes.
+                    keep_prefixes = (source == "hbm" and strategy == "shared" and index < len(plan)
+                                     and plan[index][:4] == (n, c, "dram", r))
+                    previous = spec[:4] if keep_prefixes else None
+                finally:
+                    if not keep_prefixes:
+                        await clear_tiers(session, lmcache)
+                        prefixes.clear()
+                        print(f"  Reset after input={n} C={c} {source}: SGLang cache cleared"
+                              + (", LMCache clear acknowledged" if lmcache else ""), flush=True)
         print(f"Completed {len(results)}/{len(plan)} in {time.perf_counter()-started:.1f}s  {out/'summary.csv'}", flush=True)
         return results
 

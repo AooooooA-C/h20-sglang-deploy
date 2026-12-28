@@ -11,7 +11,7 @@ from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from benchmark_native import options, run, prefix_plan, cases, native_engine
+from benchmark_native import priming_policy, options, run, prefix_plan, cases, native_engine
 
 
 class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
@@ -21,7 +21,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         tok.start().return_value.encode.return_value = [1]
         self.addCleanup(tok.stop)
         self.device, self.host = {}, {}
-        self.resets = self.evictions = 0
+        self.resets = self.evictions = self.mp_clears = 0
         self.primes = 0
         self.branches = set()
         self.mixed = False
@@ -29,6 +29,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_get("/server_info", self.info)
         app.router.add_post("/flush_cache", self.flush)
+        app.router.add_post("/hicache/storage-backend/clear", self.clear_mp)
         app.router.add_post("/flush_hbm_cache", self.flush)
         app.router.add_post("/generate", self.generate)
         self.server = TestServer(app)
@@ -47,7 +48,15 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         mp = getattr(self, "mp", False)
         return web.json_response(dict(served_model_name="GLM-5.3-Flash", model_path=".", enable_hierarchical_cache=not mp, enable_lmcache=mp, max_req_input_len=69632,
                                       page_size=getattr(self, "page_size", 256),
-                                      max_total_num_tokens=589824, max_running_requests=8))
+                                      max_total_num_tokens=getattr(self, "capacity", 589824), max_running_requests=8))
+
+    async def clear_mp(self, req):
+        self.assertTrue(self.mp)
+        self.assertFalse(self.device)
+        self.mp_clears += 1
+        self.host.clear()
+        self.branches.clear()
+        return web.Response(text="Hierarchical cache storage backend cleared.\n")
 
     async def flush(self, req):
         if getattr(self, "reject_admin", False):
@@ -117,7 +126,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
     async def test_matrix(self):
         with contextlib.redirect_stdout(io.StringIO()):
             rows = await run(options(self.args))
-        self.assertEqual((len(rows), self.resets, self.evictions), (18, 12, 27))
+        self.assertEqual((len(rows), self.resets, self.evictions), (18, 13, 27))
         self.assertLessEqual(self.peak, 8)
         self.assertGreaterEqual(self.peak, 1)
         folder = next(self.out.iterdir())
@@ -153,6 +162,8 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rows[-1]["backend"], "lmcache")
             self.assertGreater(rows[-1]["dram_ratio"], .85)
         self.assertEqual(self.evictions, 0)
+        self.assertEqual(self.mp_clears, 10)
+        self.assertFalse(self.device or self.host)
 
     async def test_partial_and_warmup(self):
         rows = await run(options(self.args + ["--input-len", "4096", "--concurrency", "8",
@@ -209,10 +220,52 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.peak, 8)
         self.assertEqual(rows[0]["completed"], 8)
 
+    def test_capacity_policy(self):
+        opts = options(self.args[:4] + ["--allow-flush", "--align", "256"])
+        hbm = [spec for spec in cases(opts) if spec[2] == "hbm"]
+        self.assertEqual([spec[:2] for spec in hbm
+                          if priming_policy(spec, 1, 589824, 256)[0] == "per_batch"],
+                         [(65536, 8)])
+        spec = hbm[-1]
+        self.assertEqual(spec[-1][23], (59136, 3))
+        self.assertEqual(priming_policy(spec, 1, 589824, 256)[1], 845568 + 8*256)
+        self.assertEqual(priming_policy(spec, 1, 900000, 256)[0], "shared")
+        self.assertEqual(priming_policy(spec, 0, 800000, 256)[0], "shared")
+        self.assertEqual(priming_policy(spec, 1, 800000, 256)[0], "per_batch")
+
+    async def test_capacity_isolation(self):
+        self.capacity = 589824
+        args = self.args[:4] + ["--allow-flush", "--input-len", "65536",
+                                "--concurrency", "8", "--cache-source", "hbm", "dram"]
+        hbm, dram = await run(options(args))
+        samples = [json.loads(line) for line in next(self.out.glob("*/requests.jsonl")).read_text().splitlines()]
+        sample = next(row for row in samples if row["source"] == "hbm" and row["index"] == 23)
+        self.assertEqual((sample["hbm"], sample["dram"]), (59136, 0))
+        self.assertEqual((hbm["priming_strategy"], hbm["primed_groups"]), ("per_batch", 48))
+        self.assertEqual((hbm["requests"], hbm["hbm_ratio"]), (40, .9))
+        self.assertEqual((dram["priming_strategy"], dram["primed_groups"]), ("shared", 9))
+        self.assertFalse(dram["reused_hbm_plan"])
+        self.assertEqual(dram["dram_ratio"], .9)
+        self.assertEqual(self.resets, 8)
+        self.assertFalse(self.device or self.host)
+
+    async def test_partial_capacity_lmcache(self):
+        self.mp = self.missing_patch = True
+        self.capacity = 33000
+        args = self.args + ["--input-len", "4096", "--concurrency", "8",
+                            "--num-prompts", "17", "--cache-source", "hbm", "dram",
+                            "--lmcache-dram-only"]
+        hbm, dram = await run(options(args))
+        for row in (hbm, dram):
+            self.assertEqual((row["priming_strategy"], row["primed_groups"]), ("per_batch", 17))
+            self.assertEqual(row["last_batch"], 1)
+            self.assertAlmostEqual(row[row["source"] + "_ratio"], row["planned_ratio"])
+        self.assertFalse(self.device or self.host)
+
     async def test_paired_reuse(self):
         args = self.args[:4] + ["--input-len", "4096", "--allow-flush"]
         rows = await run(options(args))
-        self.assertEqual((self.resets, self.primes, self.evictions), (4, 11, 12))
+        self.assertEqual((self.resets, self.primes, self.evictions), (5, 11, 12))
         self.assertEqual([r["requests"] for r in rows], [5]*3 + [40]*3)
         for row in rows:
             self.assertEqual(row["batches"], 5)
@@ -226,7 +279,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         args = self.args[:4] + ["--allow-flush", "--input-len", "4096", "--concurrency", "8",
                                "--cache-source", "dram", "--repeat", "2"]
         rows = await run(options(args))
-        self.assertEqual((self.resets, self.evictions), (1, 3))
+        self.assertEqual((self.resets, self.evictions), (2, 3))
         self.assertEqual(self.primes, rows[0]["primed_groups"])
         self.assertEqual(rows[0]["requests"], 16)
         self.assertFalse(rows[0]["reused_hbm_plan"])

@@ -73,6 +73,22 @@ bash run_benchmark_native.sh --check
 
 正式压测每组预热 1 批、测量 5 批，共 405 条正式请求。完成标志为 `Completed 18/18`。只测某个场景可追加 `--cache-source cold`、`--cache-source hbm` 或 `--cache-source dram`。增加样本可加 `--repeat 10`。若 64K × 8 容量不足，先用 `--input-len 4096 --concurrency 1 8` 定位问题，不把子集当完整结果。
 
+### 按 GPU 容量选择预埋方式
+
+脚本读取 `/server_info` 的 `max_total_num_tokens` 和页大小。HBM 共享预埋预算包括所有独立前缀、预热及正式请求的独立后缀（按页对齐），另给每个并发请求预留一页。它是保守估算，未覆盖 Mamba 状态槽位等独立资源，仍逐请求核对实际命中来源。
+
+- `shared` 表示一次预埋、多批复用。只有共享预埋的 HBM 阶段才会把完整备份留给紧接的同配置 DRAM 阶段。
+- `per_batch` 表示预算超过容量。每批（含预热）开始前清空两层并只预埋本批所需前缀。按整组分配的页数不变。DRAM 阶段会重新预埋完整前缀集，若仅预埋这些前缀也放不下，DRAM 同样按批预埋。
+- `none` 表示冷请求，无需预埋。每个阶段结束后清理缓存，除非下一阶段复用完整备份。末组和测量异常时也尝试清理。仅用于独占服务，LMCache 会额外调用 `/hicache/storage-backend/clear` 清空共享 MP 缓存，接口确认不代表已独立核实每条数据均已删除。
+
+以 65536 输入、并发 8、页大小 256、预热 1 批和正式 5 批为例，共享预算为 847616 tokens，超过 589824。此时 HBM 预埋 6 × 8 条，正式统计仍是 40 条，组目标 90%。其他默认 HBM 组合仍使用共享预埋。重新预埋会增加整轮耗时。汇总中的 `priming_strategy`、`shared_budget_tokens`、`primed_groups` 分别记录策略、共享预算和实际预埋请求数。`prime_s`、`batch_reset_s`、`evict_s` 分别统计预埋、同阶段批间重置和 DRAM 回读前设备驱逐耗时，均不计入 `measured_s`。
+
+复测 64K 并发 8 的两种命中场景，保留默认预热和 5 批正式请求。LMCache 纯内存配置另加 `--lmcache-dram-only`。
+
+```bash
+bash run_benchmark_native.sh --allow-flush --input-len 65536 --concurrency 8 --cache-source hbm dram
+```
+
 ## 结果解读
 
 每次运行单独写入 `results/时间戳/`。在四轮的 `summary.csv` 或 `summary.json` 中按 model、backend、input_len、concurrency 和 source 对照。保留 `config.json`、逐请求 `requests.jsonl` 和服务日志用于复核。
@@ -88,7 +104,7 @@ bash run_benchmark_native.sh --check
 
 ### 如何保证缓存来源
 
-1. 冷请求使用不同前缀。HBM 先写入独立前缀，再换后缀复用。DRAM 在每批前驱逐本地缓存，复用相同的预埋前缀。独立测试 DRAM 时会自动预埋。按服务页大小分配命中页，4K、256-token 页下交替使用 3584 和 3840 token，目标为整组 90%，快速测试会有取整误差。
+1. 冷请求使用不同前缀。HBM 先写入独立前缀，再换后缀复用。DRAM 在每批前驱逐本地缓存，按同样的前缀计划回读。独立测试 DRAM 时会自动预埋。按服务页大小分配命中页，4K、256-token 页下交替使用 3584 和 3840 token，目标为整组 90%，快速测试会有取整误差。
 2. HiCache 每个 TP rank 预算 128 GB，使用 write_through、kernel、page_first。补丁通过 `/flush_hbm_cache` 回收设备上的 KV 与关联 Mamba 或滑动窗口条目，保留主机缓存。遇到 HTTP 400、422 或混合命中需检查日志和补丁，不能把结果认作纯 DRAM。
 3. LMCache MP 使用本机 5556 和管理端口 18080，chunk 256，LRU。全机共享 1024 GB 预算，按 GiB 换算为 953.67431640625，按需分配。原生 `/flush_cache` 重置 SGLang 本地树，MP 进程保留数据，每次运行随机隔离前缀。只有本地纯 DRAM 配置才可传 `--lmcache-dram-only`，它允许把 SGLang 的 storage 回读归入 DRAM，原值见 raw_host、raw_storage。
 4. 逐请求核对命中数和来源，缺失有效 TTFT、命中不符或服务报错会停止。保留失败现场，优先看终端首个错误、最近的服务日志和 requests.jsonl。原生入口不再汇总自定义服务端计时字段。
