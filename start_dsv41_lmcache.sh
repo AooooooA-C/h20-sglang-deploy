@@ -7,6 +7,12 @@ source "$SCRIPT_DIR/common/server_utils.sh"
 tag=dsv41
 served=DeepSeek-V4.1-Flash
 expected=deepseek_v41
+graph_args=(--cuda-graph-max-bs-decode 64)
+if [[ ${1:-} == --diagnose ]]; then
+    shift
+    graph_args=(--disable-prefill-cuda-graph --disable-decode-cuda-graph)
+    echo "Diagnostic run: prefill/decode CUDA Graph disabled. JIT unchanged."
+fi
 init_lmcache_client "$@"
 mq_timeout=900  # LMCache 客户端操作超时（秒），包括 KV 注册。
 
@@ -23,7 +29,7 @@ args=(
     --moe-runner-backend flashinfer_mxfp4
     --max-total-tokens 589824
     --max-running-requests 256
-    --cuda-graph-max-bs-decode 64
+    "${graph_args[@]}"
     --reasoning-parser auto
     --tool-call-parser auto
     --enable-lmcache

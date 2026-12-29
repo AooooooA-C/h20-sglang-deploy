@@ -55,7 +55,7 @@ if [[ $mode == --background ]]; then
     nohup "${daemon[@]}" </dev/null >>"$log" 2>&1 &
     pid=$!
     echo "LMCACHE_PID=$pid" | tee -a "$log"
-    echo "Startup pending. Stop daemon: kill -TERM $pid"
+    echo "Startup pending. Inspect: bash check_lmcache.sh  Stop after engine exits: bash stop_lmcache.sh"
 else
     echo "LMCACHE_PID=$$" | tee -a "$log"
     exec "${daemon[@]}" > >(tee -a "$log") 2>&1

@@ -58,7 +58,21 @@ bash start_dsv41_lmcache.sh --background
 bash run_dsv41.sh lmcache --allow-flush
 ```
 
-测完先停止 SERVER_PID，待退出后按需停止 LMCACHE_PID。
+测完先停止 SERVER_PID，待退出后按需运行 `bash stop_lmcache.sh`。
+
+<a id="registration"></a>
+### 注册超时后如何重试
+
+1. 在启动 MP 的同一容器和仓库目录执行 `bash check_lmcache.sh`。自定义过 `LOG_PATH`、`LMCACHE_VENV` 或端口时沿用原环境。检查结果是当前快照。注册 ID 和 CUDA 设备来自这次 MP 日志的累计记录，不能证明所有客户端收到响应。缓存对象为零时仍可能有显存占用。
+2. 确认 SGLang 已退出且没有其他客户端使用该 MP，再执行 `bash stop_lmcache.sh`。脚本核对本容器的命令、端口和日志 PID，发送 TERM 并等待 30 秒，随后打印资源状态。仅在确认仍未退出且可以丢弃缓存时运行 `bash stop_lmcache.sh --force`，它会再次等待 30 秒才发送 KILL。不要拿 nvidia-smi 显示的宿主机 PID 在容器内直接操作。
+3. 确认旧进程消失、显存回到启动前水平后，运行 `bash start_lmcache.sh --background`。重复执行 `bash check_lmcache.sh`，等到健康检查为 healthy、MP 端口开放且内存扩容达到 100%。
+4. 本轮只运行下面的诊断命令，替代常规推理启动命令。
+
+```bash
+bash start_dsv41_lmcache.sh --diagnose --background
+```
+
+诊断模式关闭 Prefill 和 Decode CUDA Graph，移除 Decode 捕获批量上限，保留 589824 token、900 秒和 JIT 设置。按输出的路径查看 SGLang 日志，同时用 `bash check_lmcache.sh` 观察 MP。记录两边的注册时间、首个异常或服务就绪时间。单次成功不能排除 JIT 或其他因素。正式对比时恢复默认启动命令，诊断结果单独保存。
 
 ## 3. 比较结果
 

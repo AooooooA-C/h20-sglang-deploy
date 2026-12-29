@@ -199,9 +199,13 @@ bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only
 ```bash
 # 停止推理服务
 kill -TERM <SERVER_PID>
-# 确认推理服务退出后，按需停止缓存服务
-kill -TERM <LMCACHE_PID>
+# 查看 MP 健康、内存扩容、累计注册记录和 GPU 占用
+bash check_lmcache.sh
+# 确认推理服务退出后，按需停止缓存服务并复查资源
+bash stop_lmcache.sh
 ```
+
+注册超时后若显存仍有占用，请在原容器执行上述检查。停止 MP 会丢弃共享缓存。强停条件和关闭 CUDA Graph 的对照步骤见 [DeepSeek 注册超时排查](DEEPSEEK.md#registration)。
 
 | 对照项 | HiCache 原始基线 | LMCache |
 |---|---|---|
