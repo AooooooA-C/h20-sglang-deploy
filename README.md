@@ -1,6 +1,27 @@
 # 单机 8 × H20-3e 部署 GLM-5.3-Flash 与 DeepSeek-V4.1-Flash
 
-**DeepSeek 用户**请看 [DeepSeek 两套缓存测试](DEEPSEEK.md)。下面的命令以 GLM 为例。
+## DeepSeek-V4.1-Flash 启动配置
+
+**DeepSeek + LMCache 自 [955fa07](https://github.com/AooooooA-C/h20-sglang-deploy/commit/955fa07) 起使用 589824 token 上限和 900 秒客户端操作超时。** 完整启动、切换服务和结果对比见 [DeepSeek 测试指南](DEEPSEEK.md)。
+
+| 参数 | DeepSeek + HiCache | DeepSeek + LMCache |
+|---|---|---|
+| `--max-total-tokens` | 自动 | 589824 |
+| 主机缓存 | `--hicache-ratio 2` | MP 共享 1024 GB |
+| `extra_config` 下的 `lmcache.mp.mq_timeout` | 不适用 | 900 秒，含 KV 注册 |
+
+在容器中运行 `bash start_dsv41_lmcache.sh --dry-run` 可预览参数和 `Requested lmcache.mp.mq_timeout=900s`。预览不会创建 YAML。
+
+正式启动时，先等待独立 MP 就绪和内存扩容完成，再运行 `bash start_dsv41_lmcache.sh --background`。按终端打印的 `Log:` 路径查看本次 **SGLang 推理日志**，开头应有 `Effective lmcache.mp.mq_timeout=900s`。同名 YAML 应包含以下配置。
+
+```yaml
+extra_config:
+  lmcache.mp.mq_timeout: 900
+```
+
+如果只有 `mp_host` 和 `mp_port`，先核对本轮日志路径以及 [DeepSeek 启动脚本](start_dsv41_lmcache.sh) 和 [公共启动工具](common/server_utils.sh) 的版本。端口监听检查的等待上限仍为 300 秒。
+
+## 四套启动脚本与 Timing 测试
 
 每个入口的 `args` 数组列出该组合的完整 SGLang 参数。调整某个组合时只需编辑对应脚本。
 
@@ -11,7 +32,20 @@
 
 四个入口共用 [common/server_utils.sh](common/server_utils.sh) 处理环境检查、日志和进程管理。LMCache 的独立 MP 服务仍由 [start_lmcache.sh](start_lmcache.sh) 启动。可在任一入口命令前加 `DRY_RUN=1` 预览参数。
 
-SGLang v1.0.0，GLM 服务端并发上限为 8，DeepSeek 使用 H200 单机高吞吐配方，上限为 256。两者均测试客户端并发 1 和 8。GLM 的 HiCache 每卡主机缓存预算 128 GB，DeepSeek 使用 `--hicache-ratio 2`。对比 **LMCache** 时复用第 1 步的容器，直接跳到 [LMCache 启动与验证](#lmcache-启动与验证)，无需 HiCache 补丁。
+SGLang v1.0.0 下，GLM 服务端并发上限为 8，DeepSeek 为 256。客户端均测并发 1 和 8。**下列测试会清空缓存，仅在独占实例上选择对应的一条执行。** 两个模型均采集客户端 TTFT、服务端 TTFT、Prefill 耗时和排队时间，并保留吞吐量与命中率。
+
+| 当前运行的服务 | 完整 Timing 测试（18 组） |
+|---|---|
+| GLM + HiCache | `bash run_benchmark_timing.sh --allow-flush` |
+| GLM + LMCache | `bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only` |
+| DeepSeek + HiCache | `bash run_dsv41.sh hicache --allow-flush` |
+| DeepSeek + LMCache | `bash run_dsv41.sh lmcache --allow-flush` |
+
+两条 LMCache 命令仅适用于纯本机 DRAM。DeepSeek 入口会先检查模型和缓存后端，再调用 [run_benchmark_timing.sh](run_benchmark_timing.sh)。
+
+## GLM-5.3-Flash 部署
+
+下方步骤以 GLM 为例。HiCache 每卡主机缓存预算 128 GB。对比 **LMCache** 时复用第 1 步的容器，直接跳到 [LMCache 启动与验证](#lmcache-启动与验证)，无需 HiCache 补丁。
 
 准备好带 Docker 和 NVIDIA Container Toolkit 的 Linux 独占测试机，将本仓库放在 `/home` 或 `/mnt` 下，可信模型权重放在 `/home/models/GLM-5.3-Flash`。在宿主机进入仓库根目录。已有容器可直接在容器内从第 2 步开始。
 
