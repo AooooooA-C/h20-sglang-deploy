@@ -14,7 +14,11 @@ if [[ ${1:-} == --diagnose ]]; then
     echo "Diagnostic run: prefill/decode CUDA Graph disabled. JIT unchanged."
 fi
 init_lmcache_client "$@"
-mq_timeout=900  # LMCache 客户端操作超时（秒），包括 KV 注册。
+mq_timeout=${LMCACHE_MQ_TIMEOUT-900}  # 客户端操作超时（秒），包括 KV 注册。
+[[ $mq_timeout =~ ^[1-9][0-9]{0,8}$ ]] || {
+    echo "LMCACHE_MQ_TIMEOUT must be an integer in seconds (1-999999999)" >&2
+    exit 2
+}
 
 # 在 H200 高吞吐配方上限制 KV 容量，排查 H20-3e 注册超时。
 args=(

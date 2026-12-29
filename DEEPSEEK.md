@@ -63,6 +63,14 @@ bash run_dsv41.sh lmcache --allow-flush
 <a id="registration"></a>
 ### 注册超时后如何重试
 
+**优先保留原 CUDA Graph 配置并延长等待时间**。按下方第 1～3 步清理失败现场并启动默认 1024 GB 的 MP，随后用下面的命令替代第 4 步。不要加 `--diagnose`。Decode 捕获上限为 64，Prefill 由引擎决定，总 token 上限仍为 589824。
+
+```bash
+LMCACHE_MQ_TIMEOUT=3600 bash start_dsv41_lmcache.sh --background
+```
+
+检查本次 SGLang 日志中的 `Effective lmcache.mp.mq_timeout=3600s`。该变量只影响 DeepSeek 的 LMCache 客户端操作等待时间，默认 900 秒。延长等待不会加速注册。若需单独排查 CUDA Graph，再使用第 4 步。
+
 1. 在启动 MP 的同一容器和仓库目录执行 `bash check_lmcache.sh`。自定义过 `LOG_PATH`、`LMCACHE_VENV` 或端口时沿用原环境。检查结果是当前快照。注册 ID 和 CUDA 设备来自这次 MP 日志的累计记录，不能证明所有客户端收到响应。缓存对象为零时仍可能有显存占用。
 2. 确认 SGLang 已退出且没有其他客户端使用该 MP，再执行 `bash stop_lmcache.sh`。脚本核对本容器的命令、端口和日志 PID，发送 TERM 并等待 30 秒，随后打印资源状态。仅在确认仍未退出且可以丢弃缓存时运行 `bash stop_lmcache.sh --force`，它会再次等待 30 秒才发送 KILL。不要拿 nvidia-smi 显示的宿主机 PID 在容器内直接操作。
 3. 确认旧进程消失、显存回到启动前水平后，选择下表中的一条命令。重复执行 `bash check_lmcache.sh`，核对配置字节数，等到健康检查为 healthy、MP 端口开放且内存扩容达到 100%。
