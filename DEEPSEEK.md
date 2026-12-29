@@ -65,7 +65,15 @@ bash run_dsv41.sh lmcache --allow-flush
 
 1. 在启动 MP 的同一容器和仓库目录执行 `bash check_lmcache.sh`。自定义过 `LOG_PATH`、`LMCACHE_VENV` 或端口时沿用原环境。检查结果是当前快照。注册 ID 和 CUDA 设备来自这次 MP 日志的累计记录，不能证明所有客户端收到响应。缓存对象为零时仍可能有显存占用。
 2. 确认 SGLang 已退出且没有其他客户端使用该 MP，再执行 `bash stop_lmcache.sh`。脚本核对本容器的命令、端口和日志 PID，发送 TERM 并等待 30 秒，随后打印资源状态。仅在确认仍未退出且可以丢弃缓存时运行 `bash stop_lmcache.sh --force`，它会再次等待 30 秒才发送 KILL。不要拿 nvidia-smi 显示的宿主机 PID 在容器内直接操作。
-3. 确认旧进程消失、显存回到启动前水平后，运行 `bash start_lmcache.sh --background`。重复执行 `bash check_lmcache.sh`，等到健康检查为 healthy、MP 端口开放且内存扩容达到 100%。
+3. 确认旧进程消失、显存回到启动前水平后，选择下表中的一条命令。重复执行 `bash check_lmcache.sh`，核对配置字节数，等到健康检查为 healthy、MP 端口开放且内存扩容达到 100%。
+
+   | 整机共享池 | 启动命令 | `memory_configured_bytes` |
+   |---|---|---:|
+   | 128 GB 诊断 | `LMCACHE_DRAM_GB=128 bash start_lmcache.sh --background` | 128000000000 |
+   | 1024 GB 默认 | `bash start_lmcache.sh --background` | 1024000000000 |
+
+   环境变量只在 MP 启动时读取。对比两种容量时，两轮都用下方诊断模式。正式压测前重启 MP 恢复默认容量。
+
 4. 本轮只运行下面的诊断命令，替代常规推理启动命令。
 
 ```bash

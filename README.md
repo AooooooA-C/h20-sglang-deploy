@@ -21,6 +21,8 @@ extra_config:
 
 如果只有 `mp_host` 和 `mp_port`，先核对本轮日志路径以及 [DeepSeek 启动脚本](start_dsv41_lmcache.sh) 和 [公共启动工具](common/server_utils.sh) 的版本。端口监听检查的等待上限仍为 300 秒。
 
+`LMCACHE_DRAM_GB` 控制整机共享的 LMCache DRAM 池，默认 1024 GB。排查注册超时时，可在旧 MP 退出后用 `LMCACHE_DRAM_GB=128 bash start_lmcache.sh --background` 启动 128 GB 诊断池。[查看切换与验证步骤](DEEPSEEK.md#registration)。
+
 ## 四套启动脚本与 Timing 测试
 
 每个入口的 `args` 数组列出该组合的完整 SGLang 参数。调整某个组合时只需编辑对应脚本。

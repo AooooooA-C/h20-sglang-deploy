@@ -18,9 +18,19 @@ done
 venv=${LMCACHE_VENV:-/opt/sglang100-lmcache059-mp}
 logdir=${LOG_PATH:-$PWD/logs}
 log=$logdir/lmcache_mp_$(date +%Y%m%d_%H%M%S)_$$.log
+# Whole-node decimal GB. LMCache's --l1-size-gb takes GiB.
+dram_gb=${LMCACHE_DRAM_GB-1024}
+[[ $dram_gb =~ ^[1-9][0-9]{0,8}$ ]] || {
+    echo "LMCACHE_DRAM_GB must be a positive integer (1-999999999 GB)" >&2
+    exit 2
+}
+budget_bytes=${dram_gb}000000000
+l1_gib=$(LC_ALL=C awk -v bytes="$budget_bytes" 'BEGIN {printf "%.17g", bytes / 1073741824}')
+pool_info="LMCache shared DRAM: $dram_gb GB ($budget_bytes bytes, $l1_gib GiB)"
 daemon=("$venv/bin/lmcache" server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
-        --chunk-size 256 --l1-size-gb 953.67431640625 --eviction-policy LRU)
+        --chunk-size 256 --l1-size-gb "$l1_gib" --eviction-policy LRU)
 if [[ $mode != --verify ]]; then
+    echo "$pool_info"
     printf '%q ' "${daemon[@]}"; echo
 fi
 if [[ $mode == --dry-run || ( $mode != --verify && ${DRY_RUN:-0} == 1 ) ]]; then exit 0; fi
@@ -30,17 +40,17 @@ export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 "$venv/bin/lmcache" server --help | grep -F -- '--l1-size-gb' >/dev/null
 if [[ $mode == --verify ]]; then echo "Verified LMCache CLI"; exit 0; fi
 ulimit -l unlimited
-python3 - "$mp" "$http" <<'PY'
+python3 - "$mp" "$http" "$budget_bytes" <<'PY'
 import socket, sys
 from pathlib import Path
-for port in sys.argv[1:]:
+for port in sys.argv[1:3]:
     try:
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(('127.0.0.1', int(port)))
     except OSError as exc:
         sys.exit(f'Cannot bind port {port}: {exc}. Is LMCache already running?')
-budget = 8 * 128 * 10**9
+budget = int(sys.argv[3])
 available = int(next(x for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:')).split()[1])*1024
 limit = Path('/sys/fs/cgroup/memory.max')
 if limit.exists() and limit.read_text().strip().isdigit():
@@ -51,6 +61,7 @@ if available <= budget:
 PY
 mkdir -p "$logdir"
 echo "Log: $log"
+echo "$pool_info" >>"$log"
 if [[ $mode == --background ]]; then
     nohup "${daemon[@]}" </dev/null >>"$log" 2>&1 &
     pid=$!
