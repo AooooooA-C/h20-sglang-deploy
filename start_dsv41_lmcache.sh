@@ -8,8 +8,9 @@ tag=dsv41
 served=DeepSeek-V4.1-Flash
 expected=deepseek_v41
 init_lmcache_client "$@"
+mq_timeout=900  # LMCache 客户端操作超时（秒），包括 KV 注册。
 
-# SGLang v1.0.0 H200 单机高吞吐配置。EP8 保留完整的 2304 维专家分片。
+# 在 H200 高吞吐配方上限制 KV 容量，排查 H20-3e 注册超时。
 args=(
     --model-path "$model"
     --served-model-name "$served"
@@ -20,6 +21,7 @@ args=(
     --mem-fraction-static 0.8
     --attention-backend dsv4
     --moe-runner-backend flashinfer_mxfp4
+    --max-total-tokens 589824
     --max-running-requests 256
     --cuda-graph-max-bs-decode 64
     --reasoning-parser auto

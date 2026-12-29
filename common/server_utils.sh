@@ -116,6 +116,7 @@ PY
 }
 
 init_lmcache_client() {
+    mq_timeout=
     mode=foreground
     case ${1:-} in
         --verify|--background|--dry-run) mode=$1; shift ;;
@@ -146,6 +147,9 @@ init_lmcache_client() {
 launch_lmcache_client() {
     if [[ $mode != --verify ]]; then
         printf '%q ' "$@"; echo
+        if [[ -n $mq_timeout ]]; then
+            echo "Requested lmcache.mp.mq_timeout=${mq_timeout}s"
+        fi
     fi
     if [[ $mode == --dry-run || ( $mode != --verify && ${DRY_RUN:-0} == 1 ) ]]; then exit 0; fi
     [[ -x "$client/bin/python3" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
@@ -197,6 +201,20 @@ PY
     mkdir -p "$logdir"
     printf 'mp_host: 127.0.0.1\nmp_port: %s\n' "$mp" > "$cfg"
     echo "Log: $log"
+    if [[ -n $mq_timeout ]]; then
+        printf 'extra_config:\n  lmcache.mp.mq_timeout: %s\n' "$mq_timeout" >> "$cfg"
+        # LMCACHE_EXTRA_CONFIG replaces the entire YAML mapping in LMCache v0.5.9.
+        python3 - "$cfg" "$mq_timeout" <<'PY' 2>&1 | tee -a "$log"
+import sys
+from lmcache.v1.client.client_config import load_mp_client_config
+
+config = load_mp_client_config(config_file_path=sys.argv[1])
+timeout = float(config.get_extra_config_value("lmcache.mp.mq_timeout", 300))
+print(f"Effective lmcache.mp.mq_timeout={timeout:g}s (config: {sys.argv[1]})")
+if timeout != float(sys.argv[2]):
+    sys.exit("Unexpected MQ timeout. Check LMCACHE_EXTRA_CONFIG, which overrides the YAML.")
+PY
+    fi
     if [[ $mode == --background ]]; then
         nohup "$@" </dev/null >>"$log" 2>&1 &
         pid=$!

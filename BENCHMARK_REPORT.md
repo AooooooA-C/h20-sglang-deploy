@@ -171,7 +171,8 @@ bash start_glm53_lmcache.sh --background
 | 服务模型名 / 权重目录 | DeepSeek-V4.1-Flash / `/home/models/DeepSeek-V4.1-Flash` | 同左 |
 | 推理启动脚本 | [start_dsv41_hicache.sh](start_dsv41_hicache.sh) | [start_dsv41_lmcache.sh](start_dsv41_lmcache.sh) |
 | `CUDA_VISIBLE_DEVICES` / `--tp-size` | 0,1,2,3,4,5,6,7 / 8 | 同左 |
-| 上下文 / 总 token 容量 | 引擎决定，实测 ____ | 引擎决定，实测 ____ |
+| 上下文 / 总 token 上限 | 自动 / 自动 | 自动 / 589824 |
+| LMCache 客户端操作超时 | 不适用 | 900 秒（含 KV 注册） |
 | 服务端并发上限 / Prefill 分块 | 256 / 引擎决定 | 同左 |
 | `--mem-fraction-static` | 0.80 | 0.80 |
 | `--attention-backend` | dsv4 | dsv4 |

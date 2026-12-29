@@ -9,7 +9,9 @@
 | 并行与容量 | TP8 + EP8，dsv4，flashinfer_mxfp4 | 同左 |
 | 调度 | 服务端上限 256，客户端并发 1 / 8，静态显存比例 0.80 | 同左 |
 | CUDA Graph | Decode 捕获上限 64，Prefill 由引擎决定 | 同左 |
-| 上下文 / 总 token 容量 / Prefill 分块 | 由 SGLang 根据模型和设备确定 | 同左 |
+| 上下文 / Prefill 分块 | 由 SGLang 根据模型和设备确定 | 同左 |
+| `--max-total-tokens` | 自动 | 589824 |
+| LMCache 客户端操作超时 | 不适用 | 900 秒，含 KV 注册 |
 | 推理与工具调用解析器 | auto / auto | 同左 |
 | 主机缓存 | `--hicache-ratio 2`，write_through，kernel，page_first | 独立 MP 共享 1024 GB，chunk 256，LRU，仅本机 DRAM |
 
@@ -40,14 +42,17 @@ bash run_dsv41.sh hicache --allow-flush
 
 ## 2. LMCache
 
-先启动独立 MP，再启动推理服务。若只重试推理服务且 MP 正常，跳过第一行。
+本轮为 H20-3e 注册超时排查，同时调整了总 token 上限与客户端超时。成功启动后仍需核对两种后端的实际 `max_total_num_tokens` 和预埋策略，不能把性能变化单独归因于缓存后端。
+
+先用 `nvidia-smi` 确认上次失败的 GPU 占用已释放。启动独立 MP 后，等待 `logs/lmcache_mp_*.log` 中的内存扩容达到 100%，再执行第二条命令。已有健康且扩容完成的 MP 可跳过第一条。
 
 ```bash
 bash start_lmcache.sh --background
+# 确认 MP 就绪且已完成内存扩容后再执行
 bash start_dsv41_lmcache.sh --background
 ```
 
-查看 `logs/dsv41_lmcache_*.log` 和 `logs/lmcache_mp_*.log`。确认服务就绪且 MP 扩容完成后执行。脚本使用 `--lmcache-dram-only`，禁止在配置了磁盘或远端存储时使用。
+在 `logs/dsv41_lmcache_*.log` 中确认 `Effective lmcache.mp.mq_timeout=900s`。脚本用 LMCache 的配置加载器回读同名 YAML，若环境变量 `LMCACHE_EXTRA_CONFIG` 覆盖超时则停止启动。该值不改变脚本等待 MP 端口监听的 300 秒上限。推理服务就绪后再执行以下测试。脚本使用 `--lmcache-dram-only`，禁止在配置了磁盘或远端存储时使用。
 
 ```bash
 bash run_dsv41.sh lmcache --allow-flush
