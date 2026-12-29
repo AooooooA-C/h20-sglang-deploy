@@ -23,6 +23,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.branches = set()
         self.mixed = False
         self.active = self.peak = 0
+        self.connections = []
         app = web.Application()
         app.router.add_get("/server_info", self.info)
         app.router.add_post("/flush_cache", self.flush)
@@ -75,6 +76,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         return web.json_response(dict(reason="evicted", unbacked_tokens=0))
 
     async def generate(self, req):
+        self.connections.append(req.transport)
         obj = await req.json()
         ids = obj["input_ids"]
         key = tuple(ids[:32])
@@ -86,6 +88,10 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"meta_info": meta})
         self.active += 1
         self.peak = max(self.peak, self.active)
+        if getattr(self, "wave_ready", None) is not None:
+            if self.active == 8:
+                self.wave_ready.set()
+            await asyncio.wait_for(self.wave_ready.wait(), timeout=10)
         await asyncio.sleep(.002)
         self.active -= 1
         prefix = self.host.get(key, [])
@@ -114,11 +120,36 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         await response.write(b"data: [DONE]\n\n")
         return response
 
+    async def test_eight_concurrent_requests(self):
+        # Hold replies until all clients arrive. New TCP connections can take
+        # longer to establish than the mock server's 2 ms processing time.
+        self.wave_ready = asyncio.Event()
+        await run(options(self.args + ["--input-len", "4096", "--concurrency", "8",
+                                       "--cache-source", "cold"]))
+        self.assertEqual(self.peak, 8)
+
+    async def test_connection_reuse(self):
+        for keep_alive in (False, True):
+            with self.subTest(keep_alive=keep_alive):
+                self.connections.clear()
+                before = set(self.out.iterdir())
+                args = self.args + ["--input-len", "4096", "--concurrency", "1",
+                                    "--cache-source", "cold"]
+                if keep_alive:
+                    args.append("--keep-alive")
+                await run(options(args))
+                self.assertEqual(len(self.connections), 8)
+                self.assertEqual(len(set(self.connections)), 1 if keep_alive else 8)
+                folder, = set(self.out.iterdir()) - before
+                config = json.loads((folder / "config.json").read_text())
+                self.assertIs(config["keep_alive"], keep_alive)
+
     @patch.dict(os.environ, SGLANG_ADMIN_API_KEY="")
     async def test_matrix(self):
         with contextlib.redirect_stdout(io.StringIO()):
             rows = await run(options(self.args))
-        self.assertEqual((len(rows), self.resets, self.evictions, self.peak), (18, 13, 27, 8))
+        self.assertEqual((len(rows), self.resets, self.evictions), (18, 13, 27))
+        self.assertLessEqual(self.peak, 8)
         self.assertFalse(self.device or self.host)
         folder = next(self.out.iterdir())
         self.assertEqual(json.loads((folder/"summary.json").read_text()), rows)

@@ -35,6 +35,8 @@ def options(argv=None):
     count.add_argument("--repeat", type=int, help="Measured batches per case (default: 5)")
     count.add_argument("--num-prompts", type=int, help="Fixed measured requests per case instead of --repeat")
     p.add_argument("--warmup-batches", type=int, default=1)
+    p.add_argument("--keep-alive", action="store_true",
+                   help="Reuse HTTP connections for comparison (default: new connection per request)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--server-timing", action="store_true", help="Also record SGLang timing metadata")
     p.add_argument("--lmcache-dram-only", action="store_true",
@@ -368,8 +370,10 @@ async def measure(session, a, spec, raw, prefixes, strategy, reuse):
 
 async def run(a):
     started = time.perf_counter()
+    print("HTTP Keep-Alive:", "enabled" if a.keep_alive else "disabled")
+    connector = aiohttp.TCPConnector(limit=max(a.concurrency), force_close=not a.keep_alive)
     async with aiohttp.ClientSession(base_url=a.base_url, timeout=aiohttp.ClientTimeout(total=1200),
-                                     connector=aiohttp.TCPConnector(limit=max(a.concurrency))) as session:
+                                     connector=connector) as session:
         async with session.get("/server_info", allow_redirects=False) as resp:
             resp.raise_for_status()
             info = await resp.json()

@@ -45,6 +45,23 @@ SGLang v1.0.0 下，GLM 服务端并发上限为 8，DeepSeek 为 256。客户�
 
 两条 LMCache 命令仅适用于纯本机 DRAM。DeepSeek 入口会先检查模型和缓存后端，再调用 [run_benchmark_timing.sh](run_benchmark_timing.sh)。
 
+### HTTP 连接设置
+
+HiCache 和 LMCache 压测默认关闭 HTTP Keep-Alive，每个请求新建连接。原有命令无需修改。DeepSeek + LMCache 在 32K 输入、并发 8 的 Cold 测试中曾在第二批断连，关闭连接复用后两批均完成。客户端遇到断连仍会停止，不自动重试生成请求，以免改变命中率。
+
+启动时检查 `HTTP Keep-Alive: disabled`。结果目录的 `config.json` 会记录 `"keep_alive": false`。新建 TCP 连接的时间计入客户端 TTFT 和吞吐计时，服务端指标仍取自 SGLang。比较两种缓存后端时请使用相同的连接设置。
+
+仅在复现旧版行为时，把 `--keep-alive` 加在压测命令末尾。以下两条命令任选其一。
+
+```bash
+# DeepSeek + LMCache 全量对照，允许连接复用
+bash run_dsv41.sh lmcache --allow-flush --keep-alive
+
+# 仅复测纯 DRAM LMCache 的 32K、并发 8、Cold 两批，默认每次新建连接
+bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only \
+    --input-len 32768 --concurrency 8 --cache-source cold --repeat 2 --warmup-batches 0
+```
+
 ## GLM-5.3-Flash 部署
 
 下方步骤以 GLM 为例。HiCache 每卡主机缓存预算 128 GB。对比 **LMCache** 时复用第 1 步的容器，直接跳到 [LMCache 启动与验证](#lmcache-启动与验证)，无需 HiCache 补丁。
