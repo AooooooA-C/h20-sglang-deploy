@@ -36,7 +36,13 @@ dram_gb=${LMCACHE_DRAM_GB-1024}
 budget_bytes=${dram_gb}000000000
 l1_gib=$(LC_ALL=C awk -v bytes="$budget_bytes" 'BEGIN {printf "%.17g", bytes / 1073741824}')
 pool_info="LMCache shared DRAM: $dram_gb GB ($budget_bytes bytes, $l1_gib GiB)"
-daemon=("$venv/bin/lmcache" server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
+nodes=${LMCACHE_NUMA_NODES:-0,1,2,3}
+numa=()
+if [[ $nodes != off ]]; then
+    numa=(numactl "--interleave=$nodes")
+fi
+pool_info+=" NUMA interleave=$nodes"
+daemon=("${numa[@]}" "$venv/bin/lmcache" server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
         --chunk-size 256 --l1-size-gb "$l1_gib" --eviction-policy LRU)
 if [[ $allocator == non-lazy ]]; then
     daemon+=(--no-l1-use-lazy)
@@ -50,6 +56,10 @@ if [[ $mode == --dry-run || ( $mode != --verify && ${DRY_RUN:-0} == 1 ) ]]; then
 [[ -x "$venv/bin/lmcache" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
 export VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" PYTHONNOUSERSITE=1
 export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+if [[ $nodes != off ]]; then
+    command -v numactl >/dev/null || { echo "Install numactl or set LMCACHE_NUMA_NODES=off" >&2; exit 1; }
+    "${numa[@]}" /bin/true || { echo "Cannot interleave on $nodes. Check numactl --hardware and container permissions." >&2; exit 1; }
+fi
 server_help=$("$venv/bin/lmcache" server --help)
 [[ $server_help == *--l1-size-gb* ]] || { echo "Missing --l1-size-gb in LMCache CLI" >&2; exit 1; }
 if [[ $allocator == non-lazy && $server_help != *--no-l1-use-lazy* ]]; then

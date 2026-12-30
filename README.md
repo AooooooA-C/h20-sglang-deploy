@@ -68,6 +68,8 @@ bash check_lmcache.sh
 
 初始化需要时间。重复执行 `bash check_lmcache.sh`，确认 MP 端口 5556 开放、`healthcheck` 返回 `healthy`、`memory_configured_bytes=512000000000`。Non-Lazy 没有扩容进度。使用 Lazy 时还要等扩容达到 100%。MP 日志在 `logs/lmcache_mp_*.log`。
 
+LMCache MP 默认使用 `numactl --interleave=0,1,2,3`，让新申请的内存页在四个 NUMA 节点间交错分配。首次使用先在容器内运行 `numactl --hardware` 核对节点。缺少命令时可在 Ubuntu 容器安装 `apt-get update && apt-get install -y numactl`。其他拓扑可设置 `LMCACHE_NUMA_NODES=0,1`，复测旧配置可设置 `LMCACHE_NUMA_NODES=off`。修改后需重启 MP，用 `numastat -p 实际MP进程号` 查看实际分布。记录测试时使用的策略，避免混用不同配置的结果。
+
 **每次只启动一个 SGLang 服务。** 若设置过 `MODEL_PATH`，切换模型前请更新它或执行 `unset MODEL_PATH`。
 
 | 模型 | HiCache | LMCache |
