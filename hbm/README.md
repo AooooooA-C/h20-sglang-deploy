@@ -31,7 +31,7 @@ bash patch_hbm.sh
 
 ## 验证回读
 
-在服务就绪后运行 `bash run_benchmark.sh --check`。默认免密，仅在可信独占实例使用。已主动配置鉴权的服务仍会校验凭据。
+在服务就绪后运行 `bash test_benchmark.sh --check`。默认免密，仅在可信独占实例使用。已主动配置鉴权的服务仍会校验凭据。
 
 脚本预热 4096 tokens，立即复用，调用一次管理接口，再换后缀回读。最后一条请求应显示 `prompt=4352 HBM=0 DRAM=4096 storage=0` 并输出 PASS。这里的 94.12% 用于验证路径。无需发送 `--evict` 的长请求。不能仅凭 HTTP 200 判断 DRAM 命中。
 

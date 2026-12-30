@@ -43,7 +43,7 @@ def options(argv=None):
     p.add_argument("--server-timing", action="store_true", help="Also record SGLang timing metadata")
     p.add_argument("--lmcache-dram-only", action="store_true",
                    help="Confirm the LMCache daemon has only local DRAM storage")
-    p.add_argument("--output-dir", type=Path, default=Path("results"))
+    p.add_argument("--output-dir", type=Path, help="Override automatic model/backend results directory")
     p.add_argument("--allow-flush", action="store_true", help="Allow instance-wide cache resets")
     a = p.parse_args(argv)
     a.base_url = a.base_url.rstrip("/")
@@ -398,6 +398,13 @@ async def warm_up(session, a, stages, out, capacity, page):
     print(f"Global warmup complete in {time.perf_counter()-started:.2f}s. Caches reset.", flush=True)
 
 
+def result_root(a, info):
+    if a.output_dir is not None:
+        return a.output_dir
+    tag = {"GLM-5.3-Flash": "glm53", "DeepSeek-V4.1-Flash": "dsv41"}.get(info.get("served_model_name"))
+    return Path("results") / tag / a.backend if tag else Path("results")
+
+
 async def run(a):
     started = time.perf_counter()
     print("HTTP Keep-Alive:", "enabled" if a.keep_alive else "disabled")
@@ -437,7 +444,7 @@ async def run(a):
         await clear_tiers(session, lmcache)
         if not lmcache and any(spec[2] == "dram" for spec in plan):
             await reset(session, True, expect_empty=True)
-        out = a.output_dir / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out = result_root(a, info) / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         out.mkdir(parents=True)
         print("Results:", out, flush=True)
         config = {key: val for key, val in vars(a).items() if key not in ("base_url", "output_dir")}

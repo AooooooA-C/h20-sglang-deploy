@@ -34,7 +34,7 @@
 | 启用参数 | `--enable-hierarchical-cache` | `--enable-lmcache --lmcache-config-file <yaml>` |
 | 缓存进程 | SGLang TP 进程内 | [start_lmcache.sh](start_lmcache.sh) 独立启动 MP |
 | DRAM 配置 | GLM 用 `--hicache-size 128`，DeepSeek 用 `--hicache-ratio 2` | `--l1-size-gb 953.67431640625`，全机共享 |
-| 全机 DRAM 目标预算 | GLM 为 8 × 128 GB，DeepSeek 按实际页数核算 | 953.67431640625 GiB = 1024 GB |
+| 全机 DRAM 目标预算 | GLM 为 8 × 128 GB，DeepSeek 按实际页数核算 | 默认 1024 GB，README 示例 512 GB（整机共享） |
 | 写入策略 | `--hicache-write-policy write_through` | 脚本未指定 |
 | I/O 后端 / 内存布局 | `--hicache-io-backend kernel` / `--hicache-mem-layout page_first` | 脚本未指定 |
 | MP 分块 / 淘汰策略 | 不适用 | `--chunk-size 256` / `--eviction-policy LRU` |
@@ -60,24 +60,24 @@ DeepSeek 在核实容量前不能视为等预算对比。实际分配量、可�
 
 ### 3.2 执行与校验
 
-使用 [run_benchmark_timing.sh](run_benchmark_timing.sh) 调用仓库的 [Python 压测脚本](benchmark_prefix_cache.py)。两套服务使用相同 GPU 和推理端口，按顺序独占测试。切换前停止上一套服务，释放对应资源。清缓存操作会影响整台推理实例。
+使用 [test_benchmark_timing.sh](test_benchmark_timing.sh) 调用仓库的 [Python 压测脚本](benchmark_prefix_cache.py)。两套服务使用相同 GPU 和推理端口，按顺序独占测试。切换前停止上一套服务，释放对应资源。清缓存操作会影响整台推理实例。
 
 先按第 4 或第 5 节启动当前模型的一个后端。确认模型名称、后端和并发上限，并通过命中检查后再压测。若请求出现混合命中或服务断开，保留原始记录，复测通过后再纳入对比。
 
 **HiCache**　先完成 HBM 驱逐补丁安装。服务就绪后依次检查状态、命中来源，再执行完整测试。
 
 ```bash
-bash run_benchmark.sh --status
-bash run_benchmark.sh --check
-bash run_benchmark_timing.sh --allow-flush
+bash test_benchmark.sh --status
+bash test_benchmark.sh --check
+bash test_benchmark_timing.sh --allow-flush
 ```
 
 **LMCache**　已独立运行的 MP 可直接复用。正式测试前确认后台内存扩容完成、只启用了本机 DRAM。若启用磁盘或远端后端，不能使用下方的 DRAM 归类选项。
 
 ```bash
-bash run_benchmark.sh --status
-bash run_benchmark.sh --check
-bash run_benchmark_timing.sh --allow-flush --lmcache-dram-only
+bash test_benchmark.sh --status
+bash test_benchmark.sh --check
+bash test_benchmark_timing.sh --allow-flush --lmcache-dram-only
 ```
 
 ### 3.3 指标口径
@@ -164,7 +164,7 @@ bash start_glm53_lmcache.sh --background
 
 ### 5.1 部署参数与运行记录
 
-以下为 [DeepSeek 两套缓存测试](DEEPSEEK.md) 的 H200 单机高吞吐配方，待 H20-3e 实机验证。实测以服务日志为准。对比结果见 `results/dsv41/comparison.csv`。
+[DeepSeek 两套缓存测试](README.md#deepseek) 基于 H200 单机高吞吐配方，已在 H20-3e 跑通。按日志填写实际共享池容量和客户端超时。对比结果见 `results/dsv41/comparison.csv`。
 
 | 参数 | HiCache | LMCache |
 |---|---|---|
@@ -172,7 +172,7 @@ bash start_glm53_lmcache.sh --background
 | 推理启动脚本 | [start_dsv41_hicache.sh](start_dsv41_hicache.sh) | [start_dsv41_lmcache.sh](start_dsv41_lmcache.sh) |
 | `CUDA_VISIBLE_DEVICES` / `--tp-size` | 0,1,2,3,4,5,6,7 / 8 | 同左 |
 | 上下文 / 总 token 上限 | 自动 / 自动 | 自动 / 589824 |
-| LMCache 客户端操作超时 | 不适用 | 900 秒（含 KV 注册） |
+| LMCache 客户端操作超时 | 不适用 | 默认 900 秒，README 示例 3600 秒（含 KV 注册） |
 | 服务端并发上限 / Prefill 分块 | 256 / 引擎决定 | 同左 |
 | `--mem-fraction-static` | 0.80 | 0.80 |
 | `--attention-backend` | dsv4 | dsv4 |

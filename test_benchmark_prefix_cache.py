@@ -11,7 +11,20 @@ from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from benchmark_prefix_cache import priming_policy, options, run, percentile, prefix_plan, cases
+from benchmark_prefix_cache import priming_policy, options, run, percentile, prefix_plan, cases, result_root
+
+
+class ResultPathTest(unittest.TestCase):
+    def test_result_paths(self):
+        args = options(["--base-url", "http://localhost", "--allow-flush"])
+        for backend in ("hicache", "lmcache"):
+            args.backend = backend
+            for model, tag in (("GLM-5.3-Flash", "glm53"), ("DeepSeek-V4.1-Flash", "dsv41")):
+                self.assertEqual(result_root(args, {"served_model_name": model}),
+                                 Path("results") / tag / backend)
+        self.assertEqual(result_root(args, {}), Path("results"))
+        args.output_dir = Path("manual")
+        self.assertEqual(result_root(args, {"served_model_name": "GLM-5.3-Flash"}), Path("manual"))
 
 
 class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
