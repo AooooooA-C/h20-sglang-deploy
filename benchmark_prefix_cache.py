@@ -35,6 +35,8 @@ def options(argv=None):
     count.add_argument("--repeat", type=int, help="Measured batches per case (default: 5)")
     count.add_argument("--num-prompts", type=int, help="Fixed measured requests per case instead of --repeat")
     p.add_argument("--warmup-batches", type=int, default=1)
+    p.add_argument("--no-global-warmup", dest="global_warmup", action="store_false",
+                   help="Skip the initial warmup suite; --warmup-batches controls per-case warmup")
     p.add_argument("--keep-alive", action="store_true",
                    help="Reuse HTTP connections for comparison (default: new connection per request)")
     p.add_argument("--seed", type=int, default=42)
@@ -297,7 +299,7 @@ def priming_policy(spec, warmups, capacity, page):
     return ("per_batch" if need > capacity else "shared"), need
 
 
-async def measure(session, a, spec, raw, prefixes, strategy, reuse):
+async def measure(session, a, spec, raw, prefixes, strategy, reuse, *, global_phase=False):
     n, c, source, r, plan = spec
     count = len(plan)
     planned = sum(k for k, _ in plan)/(n*count)
@@ -348,7 +350,7 @@ async def measure(session, a, spec, raw, prefixes, strategy, reuse):
             row.update(miss=n-row["cached"], valid=actual == expected and row["cached"] == k)
             raw.write(json.dumps(dict(input_len=n, concurrency=c, source=source, target_ratio=r,
                                       prefix_tokens=k, prefix_group=f"{k}/{slot}" if k else None,
-                                      index=j, warmup=i < 0, batch_size=len(groups),
+                                      index=j, warmup=global_phase or i < 0, batch_size=len(groups),
                                       batch_s=seconds, **row))+"\n")
             if not row["valid"]:
                 bad.append((j, expected, actual, row["cached"]))
@@ -366,6 +368,34 @@ async def measure(session, a, spec, raw, prefixes, strategy, reuse):
     result.update(evict_s=evict_s, prime_s=prime_s, primed_groups=primed_groups,
                   batch_reset_s=reset_s, priming_strategy=strategy, reused_hbm_plan=reuse)
     return result
+
+
+def global_plan(a, plan):
+    if not a.global_warmup:
+        return []
+    # Never introduce an unrequested input size, concurrency or cache source.
+    selected = {(n, c, source, r) for n, c, source, r, _ in plan}
+    stages = [(n, c, "cold", 0, 1) for n in (4096, 32768) for c in (1, 8)]
+    stages += [(4096, 1, source, .9, 2) for source in ("hbm", "dram")]
+    return [(n, c, source, r, prefix_plan(n, c, r, c*batches, a.align))
+            for n, c, source, r, batches in stages if (n, c, source, r) in selected]
+
+
+async def warm_up(session, a, stages, out, capacity, page):
+    warm = argparse.Namespace(**vars(a))
+    warm.seed = f"{a.seed}/global"
+    warm.warmup_batches = 0
+    started = time.perf_counter()
+    with (out / "global_warmup.jsonl").open("w", encoding="utf-8") as raw:
+        for index, spec in enumerate(stages, 1):
+            print(f"[Global warmup {index}/{len(stages)}]", flush=True)
+            strategy, _ = priming_policy(spec, 0, capacity, page)
+            try:
+                await measure(session, warm, spec, raw, make_prefixes(warm, spec),
+                              strategy, False, global_phase=True)
+            finally:
+                await clear_tiers(session, a.lmcache_dram_only)
+    print(f"Global warmup complete in {time.perf_counter()-started:.2f}s. Caches reset.", flush=True)
 
 
 async def run(a):
@@ -395,6 +425,7 @@ async def run(a):
         if a.align <= 0 or (page > 0 and a.align % page):
             raise ValueError(f"Choose a positive --align compatible with server page_size={page}")
         plan = list(cases(a))
+        stages = global_plan(a, plan)
         for n, c, source, _, groups in plan:
             if n >= int(info["max_req_input_len"]) or (n+a.output_len)*c > int(info["max_total_num_tokens"]):
                 raise ValueError(f"Insufficient context or GPU tokens for {n} x {c}. Check server limits.")
@@ -411,6 +442,9 @@ async def run(a):
         print("Results:", out, flush=True)
         config = {key: val for key, val in vars(a).items() if key not in ("base_url", "output_dir")}
         config["workload"] = "capacity_aware_v2"
+        config["global_warmup_plan"] = [
+            dict(input_len=n, concurrency=c, source=s, target_ratio=r, batches=len(g)//c)
+            for n, c, s, r, g in stages]
         config["server"] = {key: info.get(key) for key in ("served_model_name", "version", "tp_size",
                             "max_running_requests", "max_total_num_tokens", "max_req_input_len", "page_size",
                             "ep_size", "moe_runner_backend", "hicache_ratio", "attention_backend",
@@ -419,6 +453,8 @@ async def run(a):
                             "hicache_size", "hicache_write_policy", "hicache_io_backend", "hicache_mem_layout",
                             "mamba_radix_cache_strategy", "mamba_track_interval")}
         (out/"config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        if stages:
+            await warm_up(session, a, stages, out, int(info["max_total_num_tokens"]), page or a.align)
         results, previous, prefixes = [], None, {}
         with (out/"requests.jsonl").open("w", encoding="utf-8") as raw, \
              (out/"summary.csv").open("w", newline="", encoding="utf-8") as csvfile:

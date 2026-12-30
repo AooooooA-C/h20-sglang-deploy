@@ -93,6 +93,10 @@ bash start_dsv41_lmcache.sh --diagnose --background
 
 诊断模式关闭 Prefill 和 Decode CUDA Graph，移除 Decode 捕获批量上限，保留 589824 token、900 秒和 JIT 设置。按输出的路径查看 SGLang 日志，同时用 `bash check_lmcache.sh` 观察 MP。记录两边的注册时间、首个异常或服务就绪时间。单次成功不能排除 JIT 或其他因素。正式对比时恢复默认启动命令，诊断结果单独保存。
 
+### 预热与对照
+
+HiCache 和 LMCache 入口都在命中探针后自动运行[全局预热](README.md#全局预热默认开启)，然后启动正式 18 组测试。正式命令不变。对照旧版时使用 `bash run_dsv41.sh lmcache --allow-flush --no-global-warmup` 或将后端换为 `hicache`。比较首轮性能时，两个条件分别从新启动的推理服务开始。
+
 ## 3. 比较结果
 
 两次测试均使用原有 `run_benchmark_timing.sh`。每种方案测试 4096、32768、65536 输入，输出 1 token，客户端并发 1 和 8，分别验证 Cold 0%、HBM 90%、DRAM 90%。每场景预热 1 批、正式 5 批。实际前缀按服务页大小对齐。若命中探针失败，保留探针输出和服务日志，先排查缓存路径。

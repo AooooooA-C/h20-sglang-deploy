@@ -37,7 +37,36 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
         self.args = ["--base-url", str(self.server.make_url("/")), "--output-dir", tmp.name,
-                     "--num-prompts", "8", "--allow-flush", "--warmup-batches", "0"]
+                     "--num-prompts", "8", "--allow-flush", "--warmup-batches", "0",
+                     "--no-global-warmup"]
+
+    async def test_global_warmup(self):
+        for self.mp in (False, True):
+            before = set(self.out.iterdir())
+            args = self.args[:4] + ["--allow-flush", "--repeat", "1",
+                                    "--input-len", "4096", "32768"]
+            if self.mp:
+                args.append("--lmcache-dram-only")
+            rows = await run(options(args))
+            folder, = set(self.out.iterdir()) - before
+            cfg = json.loads((folder / "config.json").read_text())
+            self.assertEqual([x["batches"] for x in cfg["global_warmup_plan"]], [1,1,1,1,2,2])
+            warm = [json.loads(line) for line in (folder / "global_warmup.jsonl").read_text().splitlines()]
+            self.assertEqual(len(warm), 22)
+            self.assertTrue(all(r["warmup"] and r["valid"] for r in warm))
+            self.assertEqual(sorted(r["miss"] for r in warm if r["source"] == "hbm"), [256, 512])
+            self.assertEqual(sum(r["requests"] for r in rows), 54)
+            self.assertEqual(len((folder / "requests.jsonl").read_text().splitlines()), 108)
+            self.assertFalse(self.device or self.host)
+
+    async def test_global_failure(self):
+        self.mixed = True
+        with self.assertRaisesRegex(RuntimeError, "mismatch"):
+            await run(options(self.args[:4] + ["--allow-flush", "--cache-source", "dram",
+                                               "--input-len", "4096", "--concurrency", "1"]))
+        folder, = self.out.iterdir()
+        self.assertFalse((folder / "summary.csv").exists())
+        self.assertFalse(self.device or self.host)
 
     async def info(self, req):
         mp = getattr(self, "mp", False)
@@ -301,9 +330,10 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.device or self.host)
 
     async def test_paired_reuse(self):
-        args = self.args[:4] + ["--input-len", "4096", "--allow-flush"]
+        args = self.args[:4] + ["--input-len", "4096", "--allow-flush", "--no-global-warmup"]
         rows = await run(options(args))
         self.assertEqual((self.resets, self.primes, self.evictions), (5, 11, 12))
+        self.assertFalse(list(self.out.glob("*/global_warmup.jsonl")))
         self.assertEqual([r["requests"] for r in rows], [5]*3 + [40]*3)
         for row in rows:
             self.assertEqual(row["batches"], 5)
