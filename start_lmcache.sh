@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 # 单独启动 LMCache MP，保留共享 DRAM 池，独立于 SGLang 的生命周期。
 set -euo pipefail
-mode=foreground
-case ${1:-} in
-    --verify|--background|--dry-run) mode=$1; shift ;;
-esac
-if [[ $# != 0 ]]; then
-    echo "Usage: bash $0 [--verify|--background|--dry-run]" >&2
+usage() {
+    echo "Usage: bash $0 [--verify|--background|--dry-run] [--no-l1-use-lazy]" >&2
     exit 2
-fi
+}
+mode=foreground
+allocator=default
+for arg in "$@"; do
+    case "$arg" in
+        --verify|--background|--dry-run)
+            [[ $mode == foreground ]] || usage
+            mode=$arg ;;
+        --no-l1-use-lazy)
+            [[ $allocator == default ]] || usage
+            allocator=non-lazy ;;
+        *) usage ;;
+    esac
+done
 mp=${LMCACHE_PORT:-5556}
 http=${LMCACHE_HTTP_PORT:-18080}
 for p in "$mp" "$http"; do
@@ -29,6 +38,10 @@ l1_gib=$(LC_ALL=C awk -v bytes="$budget_bytes" 'BEGIN {printf "%.17g", bytes / 1
 pool_info="LMCache shared DRAM: $dram_gb GB ($budget_bytes bytes, $l1_gib GiB)"
 daemon=("$venv/bin/lmcache" server --host 127.0.0.1 --port "$mp" --http-host 127.0.0.1 --http-port "$http"
         --chunk-size 256 --l1-size-gb "$l1_gib" --eviction-policy LRU)
+if [[ $allocator == non-lazy ]]; then
+    daemon+=(--no-l1-use-lazy)
+    pool_info+=" allocator=non-lazy (--no-l1-use-lazy)"
+fi
 if [[ $mode != --verify ]]; then
     echo "$pool_info"
     printf '%q ' "${daemon[@]}"; echo
@@ -37,7 +50,12 @@ if [[ $mode == --dry-run || ( $mode != --verify && ${DRY_RUN:-0} == 1 ) ]]; then
 [[ -x "$venv/bin/lmcache" ]] || { echo "Run bash setup_lmcache.sh first"; exit 1; }
 export VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH" PYTHONNOUSERSITE=1
 export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-"$venv/bin/lmcache" server --help | grep -F -- '--l1-size-gb' >/dev/null
+server_help=$("$venv/bin/lmcache" server --help)
+[[ $server_help == *--l1-size-gb* ]] || { echo "Missing --l1-size-gb in LMCache CLI" >&2; exit 1; }
+if [[ $allocator == non-lazy && $server_help != *--no-l1-use-lazy* ]]; then
+    echo "This LMCache CLI does not advertise --no-l1-use-lazy. Aborting." >&2
+    exit 1
+fi
 if [[ $mode == --verify ]]; then echo "Verified LMCache CLI"; exit 0; fi
 ulimit -l unlimited
 python3 - "$mp" "$http" "$budget_bytes" <<'PY'

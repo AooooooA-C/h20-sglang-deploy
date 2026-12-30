@@ -79,6 +79,9 @@ LMCACHE_MQ_TIMEOUT=3600 bash start_dsv41_lmcache.sh --background
    |---|---|---:|
    | 128 GB 诊断 | `LMCACHE_DRAM_GB=128 bash start_lmcache.sh --background` | 128000000000 |
    | 1024 GB 默认 | `bash start_lmcache.sh --background` | 1024000000000 |
+   | 1024 GB Non-Lazy 对照 | `LMCACHE_DRAM_GB=1024 bash start_lmcache.sh --background --no-l1-use-lazy` | 1024000000000 |
+
+   Non-Lazy 模式下无需等待 Lazy 扩容日志。启动前确认旧进程和大额内存占用已释放。可将 `--background` 换成 `--dry-run` 预览。启动后检查本轮 MP 日志中的 `allocator=non-lazy` 和进程参数。等 5556 开放、健康检查返回 healthy、配置容量与上表一致后再启动 SGLang。初始化期间端口可能尚未开放，RSS 达到目标容量不能证明初始化完成。该配置仍待 H20 验证。
 
    环境变量只在 MP 启动时读取。对比两种容量时，两轮都用下方诊断模式。正式压测前重启 MP 恢复默认容量。
 

@@ -58,7 +58,7 @@ def log_for(pid):
                 return path
 
 
-def progress(path):
+def progress(path, pid):
     ids = set()
     devices = set()
     allocation = ""
@@ -71,7 +71,10 @@ def progress(path):
             if "LazyMemoryAllocator" in line and "now total is" in line:
                 allocation = line.split("now total is")[-1].split(")")[0] + ")"
     print("MP log:", path)
-    print("Pinned memory:", allocation.strip() or "unknown")
+    if "--no-l1-use-lazy" in cmdline(pid):
+        print("L1 allocator: non-lazy (--no-l1-use-lazy). No lazy expansion counter.")
+    else:
+        print("Pinned memory:", allocation.strip() or "unknown")
     print("Cumulative registration IDs:", len(ids), "CUDA devices seen:", sorted(devices))
 
 
@@ -92,7 +95,7 @@ def check(servers, engines):
     print("Local MP PIDs:", servers, "SGLang LMCache launch PIDs:", engines)
     for pid in servers:
         if path := log_for(pid):
-            progress(path)
+            progress(path, pid)
         else:
             print("No matching launch log. Check LOG_PATH.")
     try:
