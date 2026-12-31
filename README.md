@@ -4,6 +4,8 @@
 
 [启动服务](#start) · [运行压测](#test) · [结果分析](#压测结果分析) · [DeepSeek 参数](#deepseek) · [LMCache 排障](#registration) · [报告模板](BENCHMARK_REPORT.md)
 
+[独立实验 C · LMCache 四个 NUMA 本地池](#numa-c)
+
 ## 1. 启动 Docker 容器
 
 准备一台装有 Docker 和 NVIDIA Container Toolkit 的 Linux 主机，将仓库放在 `/home` 或 `/mnt` 下。默认权重目录为 `/home/models/GLM-5.3-Flash` 和 `/home/models/DeepSeek-V4.1-Flash`。在宿主机进入仓库根目录。已有容器可直接进入容器执行第 2 步。
@@ -120,6 +122,81 @@ python3 compare_dsv41.py
 ```
 
 默认读取 `results/dsv41/{hicache,lmcache}/` 中各自最新的结果目录，缺组或命中不符会报错。也可依次指定两个目录。核对打印的测试路径，输出 `results/dsv41/comparison.csv`。以 HiCache 为基准，TTFT 降幅和输入吞吐增幅为正表示 LMCache 更优。先比较 Cold，再比较 HBM 和 DRAM，结合 Prefill 与排队耗时定位差距。
+
+<a id="numa-c"></a>
+## 独立实验 C · LMCache 四个 NUMA 本地池
+
+**实验状态**　已完成本地模拟测试，尚未在 H20 上验证启动、物理页位置和性能。前文跑通的四种组合指基线。实验代码全部位于 [numa_c/](numa_c/)，只在实验 MP 进程内适配 LMCache v0.5.9，退出即失效。原脚本、已安装的包和基线结果都保持原样。
+
+### 为什么做这个实验
+
+512 GB 单池使用 Interleave 时，进程的总内存可以分布均匀，但某张 GPU 回读的 KV 页仍可能在远端节点。我们要测的是在相同总预算下，优先把 KV 分片放在写入 GPU 附近，是否能降低 90% DRAM 命中时的 TTFT。此前 1024 GB Non-Lazy 报过 `cudaHostAlloc failed: 2`，本实验没有验证或解决该问题。
+
+### H20-3e 拓扑与目标分配
+
+以下 GPU、CPU 对应关系来自本机 `nvidia-smi topo -m`，内存容量来自 `numastat -m`。最后两列是实验计划。每个池由两张 GPU 共享，不限制每张卡恰好用 64 GB。
+
+| NUMA | GPU | CPU | 节点内存 GiB | L1 标签 | 目标 GB |
+|---|---|---|---:|---|---:|
+| 0 | 0、1 | 0–23、96–119 | 503.58 | numa0 | 128 |
+| 1 | 2、3 | 24–47、120–143 | 377.98 | numa1 | 128 |
+| 2 | 4、5 | 48–71、144–167 | 503.94 | numa2 | 128 |
+| 3 | 6、7 | 72–95、168–191 | 503.98 | numa3 | 128 |
+
+单机 TP8、PP1，按 PCI 总线顺序使用 8 张卡。单个 MP 通过四个 [原生 L1 配置](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/v1/distributed/config.py#L1202-L1253) 建立 Non-Lazy 锁页内存池，每池 128000000000 字节，合计 512 GB。沿用 chunk 256、每池 LRU、仅 DRAM。由于 [默认写入策略](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/v1/distributed/storage_controllers/write_policy.py#L99-L113) 只选首池，实验为每个池传入独立 NUMA 映射，按 [KV 分片所属 worker](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/v1/distributed/api.py#L75-L105) 选择目标池。读取和释放沿用 LMCache 的多池归属记录。多卡共享的 KV 只按规范分片键放置一份，其他读卡仍可能跨节点。热点池可能提前淘汰，容量不会自动借给其他池。
+
+### 启动与核验
+
+在已安装 LMCache 0.5.9 的容器内，从仓库根目录执行。先停止旧推理和 MP，确认显存、主机内存和端口已释放。需要 `numastat`、`libnuma.so.1` 和查询自身物理页位置的权限。建议用单独终端，实验使用 5557 和 18083。下列环境变量也要传给后续 SGLang 进程。
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID LMCACHE_PORT=5557 LMCACHE_HTTP_PORT=18083
+bash numa_c/start.sh --dry-run
+bash numa_c/start.sh --background
+```
+
+首次可将第二条启动命令改为 `NUMA_POOL_GB=1 bash numa_c/start.sh --background`，用 4 GB 验证分配、权限和 MP 健康。验证后停止小池再启动正式配置。每次启动都会打印独立的结果目录，以下将 `实际目录` 替换为打印的完整路径。
+
+```bash
+RUN=实际目录
+bash numa_c/check.sh "$RUN"
+```
+
+检查 `mp.log` 的四条 `POOL`。每池均匀抽查 256 个地址，全部落在目标节点才通过。抽样权限不足、位置不符或 GPU 拓扑不符时停止启动。出现 `NUMA_C_READY` 后还要等待检查脚本显示 `Healthy MP, four pools`。正式配置下四个池的 configured 均应为 128000000000。不要用基线的 MP 检查或停服脚本管理本实验。
+
+保持模型和负载不变，复用已验证的 SGLang 服务与计时客户端作为对照工具。以下以 DeepSeek 为例。等待推理服务就绪后再执行测试。GLM 使用 `bash start_glm53_lmcache.sh --background` 并将输出路径末尾换为 `glm53`。
+
+```bash
+LMCACHE_MQ_TIMEOUT=3600 bash start_dsv41_lmcache.sh --background
+```
+
+```bash
+bash test_benchmark.sh --status
+bash test_benchmark.sh --check
+bash numa_c/check.sh "$RUN"
+bash test_benchmark_timing.sh --allow-flush --lmcache-dram-only --output-dir "$RUN/dsv41"
+bash numa_c/check.sh "$RUN"
+```
+
+确认模型、后端和命中探针正确后再跑正式 18 组。若命中来源或数量异常，保留日志并判定该组无效。结束时先停 SGLang，核对 `cat "$RUN/pid"` 对应的命令确为本次 `numa_c/mp.py`，再向该 PID 发送 SIGTERM。关闭实验终端即可恢复原有端口环境。
+
+### 实测记录
+
+每次检查在 `$RUN/check_*/` 保存进程 NUMA 分布、路由日志、健康和状态 JSON。启动目录另存拓扑、启动前内存和提交号。`FIRST_ROUTE` 仅说明已选择目标池，需结合探针后的 used、objects 和真实命中验证。完整测试后复查四池 used 和 objects 是否归零。RSS 保留不能作为清理失败的依据。
+
+| 运行目录 / 模型 | 池 | 本地抽样页 / 256 | 首次路由 worker | 探针后 used / objects | 清理后 used / objects |
+|---|---|---|---|---|---|
+| 待测 | numa0 | — | — | — | — |
+| 待测 | numa1 | — | — | — | — |
+| 待测 | numa2 | — | — | — | — |
+| 待测 | numa3 | — | — | — | — |
+
+对照组使用 512 GB 单池 Non-Lazy + Interleave。两组保持模型、TP、token 上限、预热和连接策略一致，分别记录 Cold、HBM、DRAM 的结果。四池同时改变了淘汰范围和分配路径，单凭 TTFT 差异无法证明跨 NUMA 传输是唯一原因。
+
+| 模型 / 输入 / 并发 / 命中来源 | 配置 | 实测命中率 | 客户端 TTFT 均值 / P50 ms | 服务端 TTFT / Prefill / 排队均值 ms | 输入 tok/s | 结果目录 |
+|---|---|---|---|---|---|---|
+| 待测 | 单池 Interleave | — | — | — | — | — |
+| 待测 | 四池本地分配 | — | — | — | — | — |
 
 ## 压测选项与计时
 
