@@ -19,6 +19,8 @@ class HitLogTest(unittest.TestCase):
         for rank, gpu, host, storage in [(0,0,0,0), (0,256,0,0), (0,0,256,0),
                                          (0,256,256,0), (0,0,0,256), (1,256,256,0)]:
             req = NS(_cache_breakdown_computed=False, rid="abc", origin_input_ids=range(1024),
+                     prefix_len=gpu+host+storage, host_hit_length=host+storage+128,
+                     host_loaded_length=host+storage, mamba_host_hit_length=64,
                      cached_tokens_device=gpu, cached_tokens_host=host, cached_tokens_storage=storage)
             logger = Mock()
             for _ in range(2):
@@ -28,6 +30,9 @@ class HitLogTest(unittest.TestCase):
                 continue
             logger.info.assert_called_once()
             fmt, *values = logger.info.call_args.args
+            self.assertIn(f"req.prefix_len={gpu+host+storage} req.host_hit_length={host+storage+128} "
+                          f"req.host_loaded_length={host+storage} req.mamba_host_hit_length=64 ",
+                          fmt % tuple(values))
             self.assertIn(f"req.cached_tokens_device={gpu} req.cached_tokens_host={host} "
                           f"req.cached_tokens_storage={storage} mixed_hbm_dram={bool(gpu and host)}",
                           fmt % tuple(values))

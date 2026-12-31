@@ -65,9 +65,13 @@ HIT_ANCHOR = "                    req._cache_breakdown_computed = True\n"
 HIT_LOG = '''                    if get_parallel().tp_rank == 0:
                         logger.info(
                             "[CacheHit] rid=%r prompt_tokens=%d "
+                            "req.prefix_len=%d req.host_hit_length=%d "
+                            "req.host_loaded_length=%d req.mamba_host_hit_length=%d "
                             "req.cached_tokens_device=%d req.cached_tokens_host=%d "
                             "req.cached_tokens_storage=%d mixed_hbm_dram=%s",
                             req.rid, len(req.origin_input_ids),
+                            req.prefix_len, req.host_hit_length,
+                            req.host_loaded_length, req.mamba_host_hit_length,
                             req.cached_tokens_device, req.cached_tokens_host,
                             req.cached_tokens_storage,
                             req.cached_tokens_device > 0 and req.cached_tokens_host > 0,

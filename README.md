@@ -143,6 +143,15 @@ tail -F "$(ls -t logs/glm53_hicache_*.log | head -1)" | grep --line-buffered -F 
 
 另一个终端执行 `bash test_benchmark.sh --check` 或正式压测。TP0 在首个 Prefill 分块计算命中时输出一次 `[CacheHit]`。按 `rid` 对照新版 `requests.jsonl`，服务日志还包含预埋、探针和预热。设备和主机计数均大于零时 `mixed_hbm_dram=True`。若本应走 DRAM 却全部命中 HBM，mixed 也为 False，仍应视为异常。计数反映 SGLang 的前缀归属，不能独立证明实际传输字节数。
 
+同一行还会输出以下 SGLang 原生字段，便于核对匹配与回读是否一致。仅服务端日志包含这四项。
+
+| 字段 | 含义 |
+|---|---|
+| `req.prefix_len` | 本次可复用的前缀长度 |
+| `req.host_hit_length` | 匹配到的主机 FULL KV 前缀长度 |
+| `req.host_loaded_length` | 回读后实际纳入设备前缀的 FULL KV 长度 |
+| `req.mamba_host_hit_length` | Mamba 状态的主机匹配长度，不能据此判断传输字节数，也不要与 FULL KV 命中数相加 |
+
 日志仅通过临时模块启用，无需重新打补丁。临时驱逐补丁用户保留 `ENABLE_HBM_FLUSH=1`。正式性能对比建议去掉 `LOG_CACHE_HITS` 后重启，避免额外日志开销。
 
 ### 停服与切换
