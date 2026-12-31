@@ -60,10 +60,33 @@ EDITS = {
 }
 
 
-def build(package, parent=None, *, check_only=False):
+SCHEDULE = "managers/schedule_batch.py"
+HIT_ANCHOR = "                    req._cache_breakdown_computed = True\n"
+HIT_LOG = '''                    if get_parallel().tp_rank == 0:
+                        logger.info(
+                            "[CacheHit] rid=%r prompt_tokens=%d "
+                            "req.cached_tokens_device=%d req.cached_tokens_host=%d "
+                            "req.cached_tokens_storage=%d mixed_hbm_dram=%s",
+                            req.rid, len(req.origin_input_ids),
+                            req.cached_tokens_device, req.cached_tokens_host,
+                            req.cached_tokens_storage,
+                            req.cached_tokens_device > 0 and req.cached_tokens_host > 0,
+                        )
+'''
+
+
+def add_hit_log(text):
+    if text.count(HIT_ANCHOR) != 1 or "[CacheHit]" in text:
+        raise ValueError("Unexpected SGLang cache breakdown code. Refusing duplicate or ambiguous logging.")
+    result = text.replace(HIT_ANCHOR, HIT_ANCHOR + HIT_LOG)
+    compile(result, SCHEDULE, "exec")
+    return result
+
+
+def build(package, parent=None, *, check_only=False, log_hits=False, log_only=False):
     src = package.resolve() / "srt"
     output = {}
-    for path, edits in EDITS.items():
+    for path, edits in ({} if log_only else EDITS).items():
         text = (src/path).read_text(encoding="utf-8")
         if "FlushHbmReq" in text or "flush_hbm_cache" in text or "_hbm_probe_dropped" in text:
             raise ValueError(f"Already patched: {path}")
@@ -77,8 +100,11 @@ def build(package, parent=None, *, check_only=False):
         else:
             compile(text, path, "exec")
         output[path] = text
-    output["managers/hbm_control.py"] = Path(__file__).with_name("hbm_control.py").read_text(encoding="utf-8")
-    compile(output["managers/hbm_control.py"], "hbm_control.py", "exec")
+    if not log_only:
+        output["managers/hbm_control.py"] = Path(__file__).with_name("hbm_control.py").read_text(encoding="utf-8")
+        compile(output["managers/hbm_control.py"], "hbm_control.py", "exec")
+    if log_hits or log_only:
+        output[SCHEDULE] = add_hit_log((src/SCHEDULE).read_text(encoding="utf-8"))
     if check_only:
         return output
     dest = Path(tempfile.mkdtemp(prefix="sglang-hbm-", dir=parent)).resolve()
@@ -106,12 +132,15 @@ def build(package, parent=None, *, check_only=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--log-hits", action="store_true", help="Add TP0 request counters to the HBM overlay")
+    parser.add_argument("--log-only", action="store_true", help="Keep existing HBM installation unchanged")
     parser.add_argument("--check-source", type=Path, help="Check a v1.0.0 python/sglang tree offline")
     args = parser.parse_args()
     if args.check_source:
-        files = build(args.check_source, check_only=True)
+        files = build(args.check_source, check_only=True, log_hits=args.log_hits, log_only=args.log_only)
         print("SGLang source check passed:", *files)
     else:
         if version("sglang").split("+")[0] != "1.0.0":
             raise SystemExit("Requires SGLang v1.0.0")
-        print(build(Path(importlib.util.find_spec("sglang").origin).parent))
+        print(build(Path(importlib.util.find_spec("sglang").origin).parent,
+                    log_hits=args.log_hits, log_only=args.log_only))

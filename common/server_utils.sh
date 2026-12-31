@@ -88,19 +88,32 @@ else:
     print('WARNING: cgroup limit unavailable')
 PY
 
-    if [[ ${ENABLE_HBM_FLUSH:-0} == 1 ]]; then
-        overlay="$(python3 "$SCRIPT_DIR/hbm/prepare.py")"
+    if [[ ${ENABLE_HBM_FLUSH:-0} == 1 || ${LOG_CACHE_HITS:-0} == 1 ]]; then
+        local -a overlay_args=()
+        if [[ ${ENABLE_HBM_FLUSH:-0} != 1 ]]; then
+            overlay_args+=(--log-only)
+        elif [[ ${LOG_CACHE_HITS:-0} == 1 ]]; then
+            overlay_args+=(--log-hits)
+        fi
+        overlay="$(python3 "$SCRIPT_DIR/hbm/prepare.py" "${overlay_args[@]}")"
         export PYTHONPATH="$overlay${PYTHONPATH:+:$PYTHONPATH}"
-        python3 - "$overlay" <<'PY'
+        python3 - "$overlay" "${ENABLE_HBM_FLUSH:-0}" "${LOG_CACHE_HITS:-0}" <<'PY'
 from pathlib import Path
 import sys
-import sglang.srt.managers.hbm_control as hbm
-from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
-if Path(hbm.__file__).resolve().parents[3] != Path(sys.argv[1]).resolve():
-    sys.exit("Unexpected SGLang overlay path")
-if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_OPTIONAL:
-    sys.exit("Unexpected HBM route policy")
-print("HBM overlay:", sys.argv[1])
+root = Path(sys.argv[1]).resolve()
+if sys.argv[2] == "1":
+    import sglang.srt.managers.hbm_control as hbm
+    from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
+    if Path(hbm.__file__).resolve().parents[3] != root:
+        sys.exit("Unexpected SGLang overlay path")
+    if AUTH_LEVELS.get("/flush_hbm_cache") != AuthLevel.ADMIN_OPTIONAL:
+        sys.exit("Unexpected HBM route policy")
+    print("HBM overlay:", root)
+if sys.argv[3] == "1":
+    import sglang.srt.managers.schedule_batch as batch
+    if Path(batch.__file__).resolve().parents[3] != root:
+        sys.exit("Cache hit logging overlay not loaded")
+    print("Cache hit logging enabled (TP0):", root)
 PY
     fi
     phase=serve

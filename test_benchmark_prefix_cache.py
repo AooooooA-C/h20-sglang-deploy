@@ -66,6 +66,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([x["batches"] for x in cfg["global_warmup_plan"]], [1,1,1,1,2,2])
             warm = [json.loads(line) for line in (folder / "global_warmup.jsonl").read_text().splitlines()]
             self.assertEqual(len(warm), 22)
+            self.assertTrue(all(r["rid"] == "mock-request" for r in warm))
             self.assertTrue(all(r["warmup"] and r["valid"] for r in warm))
             self.assertEqual(sorted(r["miss"] for r in warm if r["source"] == "hbm"), [256, 512])
             self.assertEqual(sum(r["requests"] for r in rows), 54)
@@ -80,6 +81,44 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         folder, = self.out.iterdir()
         self.assertFalse((folder / "summary.csv").exists())
         self.assertFalse(self.device or self.host)
+
+    async def test_pressure_without_patch(self):
+        self.missing_patch = True
+        self.pressure_sim = True
+        self.capacity = 8192
+        rows = await run(options(self.args[:4] + ["--allow-flush", "--cache-source", "dram",
+            "--input-len", "4096", "--concurrency", "1", "--repeat", "2",
+            "--dram-eviction", "pressure", "--server-timing"]))
+        result, = rows
+        self.assertEqual(result["pressure_requests_per_batch"], 3)
+        self.assertEqual(result["requests"], 2)
+        self.assertEqual(result["hbm_ratio"], 0)
+        self.assertEqual(result["dram_ratio"], result["planned_ratio"])
+        self.assertEqual(result["priming_strategy"], "per_batch")
+        self.assertEqual(self.primes, (2 + 1 + 2) * 4)
+        self.assertEqual(self.evictions, 0)
+        self.assertFalse(self.device or self.host)
+        self.assertAlmostEqual(result["input_tok_s"] * result["measured_s"], 8192)
+
+    async def test_pressure_residual_hbm_invalid(self):
+        self.capacity = 8192
+        with self.assertRaisesRegex(RuntimeError, "mismatch"):
+            await run(options(self.args + ["--cache-source", "dram", "--input-len", "4096",
+                "--concurrency", "1", "--dram-eviction", "pressure"]))
+        folder, = self.out.iterdir()
+        self.assertEqual((folder / "summary.csv").read_text(), "")
+        failed = json.loads((folder / "requests.jsonl").read_text())
+        self.assertFalse(failed["valid"])
+        self.assertEqual(failed["hbm"], failed["prefix_tokens"])
+        self.assertFalse(self.device or self.host)
+
+    async def test_flush_comparison(self):
+        rows = await run(options(self.args + ["--cache-source", "dram", "--input-len", "4096",
+            "--concurrency", "8", "--dram-eviction", "flush"]))
+        self.assertEqual(self.evictions, 1)
+        self.assertEqual(rows[0]["pressure_tokens_per_batch"], 0)
+        self.assertEqual(rows[0]["dram_eviction"], "flush")
+        self.assertEqual(rows[0]["hbm_ratio"], 0)
 
     async def info(self, req):
         mp = getattr(self, "mp", False)
@@ -126,6 +165,10 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
         if not obj["stream"]:
             self.primes += 1
             self.assertNotIn(key, self.host)
+            meta["cached_tokens"] = 0
+            if getattr(self, "pressure_sim", False):
+                while sum(map(len, self.device.values())) + len(ids) > self.capacity:
+                    self.device.pop(next(iter(self.device)))
             self.device[key] = self.host[key] = ids
             return web.json_response({"meta_info": meta})
         self.active += 1
@@ -141,7 +184,7 @@ class BenchmarkTest(unittest.IsolatedAsyncioTestCase):
             raise web.HTTPBadRequest()
         k = len(prefix)
         device = k if key in self.device else int(self.mixed and k > 0)
-        meta.update(cached_tokens=k, cached_tokens_details=dict(device=device, host=k-device))
+        meta.update(id="mock-request", cached_tokens=k, cached_tokens_details=dict(device=device, host=k-device))
         if getattr(self, "timed", False):
             meta.update(first_token_latency=.125, prefill_latency=.1, queue_time=0.)
         if getattr(self, "mp", False):

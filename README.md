@@ -107,6 +107,44 @@ SGLang v1.0.0 下，GLM 服务端并发上限为 8，DeepSeek 为 256。客户�
 
 默认按每组正式请求的总输入量分配命中页。当前 256-token 页配置下，三种输入长度的组目标都能达到 90%。实际比例看 `hbm_ratio` 和 `dram_ratio`。默认样本少，优先比较平均 TTFT、P50 和吞吐，P99 仅供参考。
 
+### 方案一 · 自然挤出 HBM，单测 HiCache DRAM
+
+在独占服务上验证自定义驱逐接口。默认用无关请求挤出 HBM，预埋到目标请求之间不调用任何清理接口。对照模式用 `/flush_hbm_cache`。两者都会在预埋之前、阶段结束后通过 `/flush_cache` 清理两级缓存。原来的 18 组入口保持不变。
+
+1. 如需查看 SGLang 服务日志，按下一节开启 `LOG_CACHE_HITS=1`。已有服务也可直接测试，压测终端会按目标请求输出响应中的同名计数。
+2. 先跑一批 4K 并发 1。第二条使用补丁作对照，必须已安装或临时加载驱逐接口。两条命令顺序执行。
+
+```bash
+bash test_dram.sh --allow-flush --quick --repeat 1 --no-global-warmup --warmup-batches 0
+bash test_dram.sh --allow-flush --quick --repeat 1 --no-global-warmup --warmup-batches 0 --dram-eviction flush
+```
+
+3. 确认目标请求只有 host 命中，再按需跑完整 6 组。输入 4096、32768、65536，客户端并发 1、8，输出 1 token。每组预热 1 批、正式 5 批，另有匹配的全局预热。按页对齐后的目标为整组约 90% 的输入命中 DRAM，余下重新计算。单条 4K 快测在 256-token 页下预期 host=3584。
+
+```bash
+bash test_dram.sh --allow-flush
+bash test_dram.sh --allow-flush --dram-eviction flush
+```
+
+自然挤出每批顺序发送 `ceil(GPU token 容量 / 压力请求长度) + 1` 条冷请求，每条最长 65536 tokens。589824 容量下是 10 条，运行时间会显著增加。每批从空缓存开始，独立预埋后再驱逐。压力也可能引发主机淘汰或后台写入，不能保证目标前缀留在 DRAM。任一目标请求发生 HBM、storage 命中或 host 数不符，该组立即停止，不写入汇总，保留失败请求。
+
+两种方式分别输出到 `results/模型/hicache_dram/pressure/时间戳/` 和 `results/模型/hicache_dram/flush/时间戳/`。使用终端打印的实际目录执行 `bash check_dram_hits.sh 结果目录`。按 `rid` 对照服务端 `[CacheHit]` 与客户端 `[DRAM target]`，排除预埋、压力和预热请求。对比 `summary.csv` 的 `ttft_mean_ms`、`input_tok_s`（含命中输入）、`uncached_input_tok_s`（未命中输入）。清理、预埋、驱逐和压力请求不计入正式 TTFT 或吞吐，`evict_s` 单独累计场景内含预热的驱逐耗时。
+
+### 检查 DRAM 请求是否也命中 HBM
+
+已有结果直接执行 `bash check_dram_hits.sh`。默认读取最近一次 GLM + HiCache 的 `requests.jsonl`，也可传入指定结果目录。只检查已写入的正式 DRAM 请求，跳过预热，不代表整轮已完成。纯 DRAM 应满足 `with_hbm=0 mixed=0 invalid=0` 且请求数大于零。每条请求按实际对齐的 `prefix_tokens` 校验。
+
+如需服务端原始计数，停掉旧推理服务后，在第 3 步 HiCache 命令前加 `LOG_CACHE_HITS=1`。例如已装驱逐补丁的 GLM 服务可运行以下命令，保留此前使用的其他环境变量。
+
+```bash
+LOG_CACHE_HITS=1 bash start_glm53_hicache.sh --background
+tail -F "$(ls -t logs/glm53_hicache_*.log | head -1)" | grep --line-buffered -F '[CacheHit]'
+```
+
+另一个终端执行 `bash test_benchmark.sh --check` 或正式压测。TP0 在首个 Prefill 分块计算命中时输出一次 `[CacheHit]`。按 `rid` 对照新版 `requests.jsonl`，服务日志还包含预埋、探针和预热。设备和主机计数均大于零时 `mixed_hbm_dram=True`。若本应走 DRAM 却全部命中 HBM，mixed 也为 False，仍应视为异常。计数反映 SGLang 的前缀归属，不能独立证明实际传输字节数。
+
+日志仅通过临时模块启用，无需重新打补丁。临时驱逐补丁用户保留 `ENABLE_HBM_FLUSH=1`。正式性能对比建议去掉 `LOG_CACHE_HITS` 后重启，避免额外日志开销。
+
 ### 停服与切换
 
 核对本次推理日志中的 `SERVER_PID` 和命令，用 `kill -TERM 实际PID` 停止推理，等待进程退出。切换到另一模型的 LMCache 测试前，执行 `bash check_lmcache.sh`，确认上轮缓存已清空、显存回到 MP 空闲水平。切换到 HiCache、更换池容量或结束实验时，确认无其他客户端后执行 `bash stop_lmcache.sh` 释放共享池。启动失败且显存未释放时参见[注册排障](#registration)。

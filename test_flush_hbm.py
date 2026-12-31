@@ -10,6 +10,30 @@ from unittest.mock import Mock, patch
 
 import check_hicache_hits as probe
 from hbm.hbm_control import _step
+from hbm.prepare import add_hit_log, HIT_ANCHOR
+
+
+class HitLogTest(unittest.TestCase):
+    def test_first_chunk_tp0_only(self):
+        code = add_hit_log("if not req._cache_breakdown_computed:\n" + HIT_ANCHOR)
+        for rank, gpu, host, storage in [(0,0,0,0), (0,256,0,0), (0,0,256,0),
+                                         (0,256,256,0), (0,0,0,256), (1,256,256,0)]:
+            req = NS(_cache_breakdown_computed=False, rid="abc", origin_input_ids=range(1024),
+                     cached_tokens_device=gpu, cached_tokens_host=host, cached_tokens_storage=storage)
+            logger = Mock()
+            for _ in range(2):
+                exec(code, dict(req=req, logger=logger, get_parallel=lambda: NS(tp_rank=rank)))
+            if rank:
+                logger.info.assert_not_called()
+                continue
+            logger.info.assert_called_once()
+            fmt, *values = logger.info.call_args.args
+            self.assertIn(f"req.cached_tokens_device={gpu} req.cached_tokens_host={host} "
+                          f"req.cached_tokens_storage={storage} mixed_hbm_dram={bool(gpu and host)}",
+                          fmt % tuple(values))
+        for invalid in ("", code, HIT_ANCHOR * 2):
+            with self.assertRaises(ValueError):
+                add_hit_log(invalid)
 
 
 class DeviceTest(unittest.TestCase):

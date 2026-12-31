@@ -41,6 +41,8 @@ def options(argv=None):
                    help="Reuse HTTP connections for comparison (default: new connection per request)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--server-timing", action="store_true", help="Also record SGLang timing metadata")
+    p.add_argument("--dram-eviction", choices=["pressure", "flush"],
+                   help="Isolated HiCache DRAM test with fresh prefixes before every batch")
     p.add_argument("--lmcache-dram-only", action="store_true",
                    help="Confirm the LMCache daemon has only local DRAM storage")
     p.add_argument("--output-dir", type=Path, help="Override automatic model/backend results directory")
@@ -62,6 +64,9 @@ def options(argv=None):
         a.hit_ratio = ([0] if "cold" in a.cache_source else []) + ([.9] if set(a.cache_source)-{"cold"} else [])
     if any(not 0 <= r < 1 for r in a.hit_ratio):
         p.error("Expected 0 <= hit ratio < 1")
+    if a.dram_eviction and (a.cache_source != ["dram"] or a.lmcache_dram_only
+                            or not all(a.hit_ratio)):
+        p.error("--dram-eviction requires HiCache, --cache-source dram and positive hit ratios")
     if not a.allow_flush:
         p.error("Dedicated server required: --allow-flush resets instance-wide caches")
     return a
@@ -159,8 +164,9 @@ async def request(session, body, n, stream, server_timing=False):
         if resp.status != 200:
             raise RuntimeError(f"/generate HTTP {resp.status}: {(await resp.text())[:300]}")
         if not stream:
-            check_count((await resp.json())["meta_info"], n)
-            return
+            meta = (await resp.json())["meta_info"]
+            check_count(meta, n)
+            return meta
         first = meta = None
         timing = {}
         async for line in resp.content:
@@ -195,7 +201,7 @@ async def request(session, body, n, stream, server_timing=False):
             timing["client_ttft_ms"] = (first-start)*1000
             for name in SERVER_TIMES:
                 timing.setdefault(name + "_ms", None)
-        return dict(ttft_ms=(first-start)*1000, cached=meta["cached_tokens"], **timing,
+        return dict(ttft_ms=(first-start)*1000, cached=meta["cached_tokens"], rid=meta.get("id"), **timing,
                     hbm=d.get("device", 0), dram=d.get("host", 0), storage=d.get("storage", 0))
 
 
@@ -299,6 +305,23 @@ def priming_policy(spec, warmups, capacity, page):
     return ("per_batch" if need > capacity else "shared"), need
 
 
+def eviction_policy(a, spec, warmups, capacity, page):
+    strategy, need = priming_policy(spec, warmups, capacity, page)
+    return ("per_batch" if a.dram_eviction else strategy), need
+
+
+async def pressure_evict(session, a):
+    # Each wave begins with a full reset before priming. Pressure uses disjoint
+    # leading tokens from all target prefixes and never touches the flush endpoint.
+    n = a.pressure_length
+    for j in range(a.pressure_count):
+        ids = tokens(f"{a.seed}/pressure/{j}", n, 14500 + j)
+        print(f"  HBM pressure {j+1}/{a.pressure_count} input={n}", flush=True)
+        meta = await request(session, payload(ids, False), n, False)
+        if meta.get("cached_tokens") != 0:
+            raise RuntimeError(f"Cannot confirm cold eviction pressure at request {j+1}")
+
+
 async def measure(session, a, spec, raw, prefixes, strategy, reuse, *, global_phase=False):
     n, c, source, r, plan = spec
     count = len(plan)
@@ -333,7 +356,10 @@ async def measure(session, a, spec, raw, prefixes, strategy, reuse, *, global_ph
             bodies.append(payload(prefixes.get(group, []) + suffix, True))
         if source == "dram":
             evict_start = time.perf_counter()
-            await reset(session, not a.lmcache_dram_only)
+            if a.dram_eviction == "pressure":
+                await pressure_evict(session, a)
+            else:
+                await reset(session, not a.lmcache_dram_only)
             evict_s += time.perf_counter() - evict_start
         start = time.perf_counter()
         batch = await asyncio.gather(*(request(session, b, n, True, a.server_timing) for b in bodies))
@@ -348,6 +374,12 @@ async def measure(session, a, spec, raw, prefixes, strategy, reuse, *, global_ph
             expected = (k if source == "hbm" else 0, k if source == "dram" else 0, 0)
             actual = (row["hbm"], row["dram"], row["storage"])
             row.update(miss=n-row["cached"], valid=actual == expected and row["cached"] == k)
+            if a.dram_eviction:
+                print(f"  [DRAM target] rid={row['rid']} warmup={global_phase or i < 0} "
+                      f"index={j} expected={k} req.cached_tokens_device={row['hbm']} "
+                      f"req.cached_tokens_host={row['dram']} req.cached_tokens_storage={row['storage']} "
+                      f"mixed_hbm_dram={row['hbm'] > 0 and row['dram'] > 0} valid={row['valid']}",
+                      flush=True)
             raw.write(json.dumps(dict(input_len=n, concurrency=c, source=source, target_ratio=r,
                                       prefix_tokens=k, prefix_group=f"{k}/{slot}" if k else None,
                                       index=j, warmup=global_phase or i < 0, batch_size=len(groups),
@@ -367,6 +399,9 @@ async def measure(session, a, spec, raw, prefixes, strategy, reuse, *, global_ph
         add_timing_summary(result, rows)
     result.update(evict_s=evict_s, prime_s=prime_s, primed_groups=primed_groups,
                   batch_reset_s=reset_s, priming_strategy=strategy, reused_hbm_plan=reuse)
+    if a.dram_eviction:
+        result.update(dram_eviction=a.dram_eviction, pressure_requests_per_batch=a.pressure_count,
+                      pressure_tokens_per_batch=a.pressure_count * a.pressure_length)
     return result
 
 
@@ -389,7 +424,7 @@ async def warm_up(session, a, stages, out, capacity, page):
     with (out / "global_warmup.jsonl").open("w", encoding="utf-8") as raw:
         for index, spec in enumerate(stages, 1):
             print(f"[Global warmup {index}/{len(stages)}]", flush=True)
-            strategy, _ = priming_policy(spec, 0, capacity, page)
+            strategy, _ = eviction_policy(a, spec, 0, capacity, page)
             try:
                 await measure(session, warm, spec, raw, make_prefixes(warm, spec),
                               strategy, False, global_phase=True)
@@ -402,6 +437,8 @@ def result_root(a, info):
     if a.output_dir is not None:
         return a.output_dir
     tag = {"GLM-5.3-Flash": "glm53", "DeepSeek-V4.1-Flash": "dsv41"}.get(info.get("served_model_name"))
+    if getattr(a, "dram_eviction", None):
+        return Path("results") / (tag or "unknown") / "hicache_dram" / a.dram_eviction
     return Path("results") / tag / a.backend if tag else Path("results")
 
 
@@ -438,11 +475,25 @@ async def run(a):
                 raise ValueError(f"Insufficient context or GPU tokens for {n} x {c}. Check server limits.")
             if info.get("max_running_requests") and c > int(info["max_running_requests"]):
                 raise ValueError(f"Increase server --max-running-requests to at least {c}")
-        policies = [priming_policy(spec, a.warmup_batches, int(info["max_total_num_tokens"]),
+        if a.dram_eviction:
+            a.pressure_count = a.pressure_length = 0
+            if info.get("hicache_write_policy", "write_through") != "write_through":
+                raise ValueError("DRAM eviction comparison requires HiCache write_through")
+            if a.dram_eviction == "pressure":
+                capacity = int(info["max_total_num_tokens"])
+                unit = page or a.align
+                limit = min(65536, int(info["max_req_input_len"])-1, capacity-unit)
+                a.pressure_length = limit // unit * unit
+                if a.pressure_length < unit:
+                    raise ValueError("Insufficient capacity for eviction pressure")
+                a.pressure_count = math.ceil(capacity / a.pressure_length) + 1
+            print(f"DRAM eviction={a.dram_eviction} pressure per batch="
+                  f"{a.pressure_count} x {a.pressure_length} tokens", flush=True)
+        policies = [eviction_policy(a, spec, a.warmup_batches, int(info["max_total_num_tokens"]),
                                    page or a.align) for spec in plan]
         # Use the first case's reset to verify access before writing any results.
         await clear_tiers(session, lmcache)
-        if not lmcache and any(spec[2] == "dram" for spec in plan):
+        if not lmcache and a.dram_eviction != "pressure" and any(spec[2] == "dram" for spec in plan):
             await reset(session, True, expect_empty=True)
         out = result_root(a, info) / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         out.mkdir(parents=True)
